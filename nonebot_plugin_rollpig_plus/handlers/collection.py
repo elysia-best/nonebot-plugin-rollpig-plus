@@ -1,10 +1,8 @@
 import datetime
 import time
 
-from nonebot import on_command
-from nonebot.adapters.onebot.v11 import Event, Message, MessageSegment
+from ..platform import Event, Message, MessageSegment, RollpigEvent, on_command, AlconnaArg
 from nonebot.log import logger
-from nonebot.params import CommandArg
 
 from ..config import plugin_config
 from ..roll_flow import build_pigsty_growth_summary
@@ -58,12 +56,12 @@ cmd_catalog = on_command("小猪图鉴", aliases={"猪猪图鉴", "完整图鉴"
 @cmd_catalog.handle()
 @guard_group_enabled(cmd_catalog)
 @guard_store_errors(cmd_catalog)
-async def _(event: Event, args: Message = CommandArg()):
+async def _(event: Event, args: str = AlconnaArg("arg")):
     if not plugin_config.rollpig_catalog_enabled:
         await cmd_catalog.finish(MessageSegment.reply(event.message_id) + "图片版小猪图鉴当前未启用。")
         return
 
-    raw_arg = args.extract_plain_text().strip()
+    raw_arg = args.strip()
     page = 1
     if raw_arg:
         try:

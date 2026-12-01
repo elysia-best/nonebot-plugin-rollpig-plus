@@ -1,9 +1,7 @@
 from __future__ import annotations
 
-from nonebot import on_command
-from nonebot.adapters.onebot.v11 import Bot, Event, GroupMessageEvent, Message, MessageSegment
+from ..platform import Bot, Event, EventContext, Message, MessageSegment, RollpigEvent, on_command, AlconnaArg
 from nonebot.log import logger
-from nonebot.params import CommandArg
 
 from ..data_manager import LocalStoreUnavailableError
 from ..helpers import command_has_no_argument, guard_group_enabled, guard_store_errors, is_superuser_user
@@ -28,7 +26,7 @@ async def _(bot: Bot, event: Event):
     """查本群最近一期封版卡，不触发自动投递或保护结算。"""
 
     reply = _event_reply(event)
-    if not isinstance(event, GroupMessageEvent):
+    if not isinstance(event, EventContext):
         await cmd_daily_report_card.finish(reply + "请在群里发送「猪圈日报」。")
         return
 
@@ -63,7 +61,6 @@ async def _(bot: Bot, event: Event):
 cmd_daily_report_switch = on_command(
     "小猪日报",
     aliases={"每日总结设置", "rollpig日报"},
-    force_whitespace=True,
     block=True,
 )
 
@@ -82,7 +79,7 @@ def _is_group_manager(event: Event) -> bool:
 
     if is_superuser_user(str(event.user_id)):
         return True
-    if not isinstance(event, GroupMessageEvent):
+    if not isinstance(event, EventContext):
         return False
     return getattr(event.sender, "role", "") in {"admin", "owner"}
 
@@ -105,7 +102,7 @@ def _parse_action_and_group_id(raw_text: str, event: Event) -> tuple[str, str]:
         elif token.isdigit():
             target_group_id = token
 
-    if not target_group_id and isinstance(event, GroupMessageEvent):
+    if not target_group_id and isinstance(event, EventContext):
         target_group_id = str(event.group_id)
     return action, target_group_id
 
@@ -115,7 +112,7 @@ def _can_control_target_group(event: Event, target_group_id: str) -> bool:
 
     if is_superuser_user(str(event.user_id)):
         return True
-    if not isinstance(event, GroupMessageEvent):
+    if not isinstance(event, EventContext):
         return False
     return str(event.group_id) == target_group_id and _is_group_manager(event)
 
@@ -132,8 +129,8 @@ def _format_status(group_id: str) -> str:
 
 
 @cmd_daily_report_switch.handle()
-async def _(event: Event, args: Message = CommandArg()):
-    raw_text = args.extract_plain_text().strip()
+async def _(event: Event, args: str = AlconnaArg("arg")):
+    raw_text = args.strip()
     action, target_group_id = _parse_action_and_group_id(raw_text, event)
 
     if not target_group_id:
@@ -144,7 +141,7 @@ async def _(event: Event, args: Message = CommandArg()):
         return
 
     if action == "status":
-        if not isinstance(event, GroupMessageEvent) or str(event.group_id) != target_group_id:
+        if not isinstance(event, EventContext) or str(event.group_id) != target_group_id:
             if not is_superuser_user(str(event.user_id)):
                 await cmd_daily_report_switch.finish(_event_reply(event) + "只有超级用户可以查看其他群的日报推送状态。")
                 return

@@ -8,10 +8,10 @@ from functools import wraps
 from typing import Any, Awaitable, Callable
 
 from nonebot import get_driver
-from nonebot.adapters.onebot.v11 import Bot, Event, GroupMessageEvent, Message, MessageSegment
+from .platform import Bot, Event, EventContext, Message, MessageSegment, get_member, get_members
 from nonebot.log import logger
 from nonebot.log import logger as nonebot_logger
-from nonebot.params import CommandArg, CommandWhitespace
+from .platform import AlconnaArg
 
 from .card_renderer import render_pig_card_image
 from .data_manager import LocalStoreUnavailableError
@@ -28,32 +28,27 @@ from .texts import DAILY_FEED_ROAST_TEXTS
 # NoneBot 的 on_command 默认按前缀命中；这些规则只收紧参数边界，不改变命令前缀与别名。
 
 
-def command_has_no_argument(command_arg: Message = CommandArg()) -> bool:
+def command_has_no_argument(command_arg: str = AlconnaArg("arg")) -> bool:
     """仅允许完整的无参数命令；纯尾随空白由 NoneBot 归一化为空参数。"""
 
-    return not command_arg
+    return not command_arg.strip()
 
 
 def roast_command_has_valid_boundary(
-    command_arg: Message = CommandArg(),
-    command_whitespace: str | None = CommandWhitespace(),
+    command_arg: str = AlconnaArg("arg"),
 ) -> bool:
     """允许完整命令、空白参数或直接 At，拒绝与命令黏连的文本。"""
 
-    if not command_arg or command_whitespace is not None:
-        return True
-
-    # QQ 输入框常把“命令 + At”编码成相邻消息段；At 本身已经是明确边界。
-    return command_arg[0].type == "at"
+    return not command_arg or command_arg[0].isspace()
 
 
 # ================================ 前置 At 命令入口 ================================ #
 
 
-def leading_at_roast_has_valid_command(event: GroupMessageEvent) -> bool:
+def leading_at_roast_has_valid_command(event: EventContext) -> bool:
     """只匹配前置 At 加完整普通烤群友命令，不修改消息或接管关群聊天。"""
 
-    if not isinstance(event, GroupMessageEvent) or not is_group_rollpig_enabled(str(event.group_id)):
+    if not isinstance(event, EventContext) or not event.group_id or not is_group_rollpig_enabled(str(event.group_id)):
         return False
 
     segments = list(event.get_message())
@@ -91,7 +86,7 @@ def leading_at_roast_has_valid_command(event: GroupMessageEvent) -> bool:
 def get_event_group_id(event: Event | None) -> str:
     """从事件中提取群号；私聊或未知事件返回空字符串。"""
 
-    return str(event.group_id) if isinstance(event, GroupMessageEvent) else ""
+    return str(event.group_id) if isinstance(event, EventContext) else ""
 
 
 def get_event_user_name(event: Event) -> str:
@@ -132,13 +127,13 @@ class RoastTargetInputError(ValueError):
 # ================================ 显式目标与回复兼容 ================================ #
 
 
-def _has_explicit_bot_target(event: GroupMessageEvent) -> bool:
+def _has_explicit_bot_target(event: EventContext) -> bool:
     """恢复适配器消费的 @Bot；不把回复附带的自动 @ 当成显式目标。"""
 
     original = list(getattr(event, "original_message", None) or event.message)
     if event.reply:
         for index, segment in enumerate(original):
-            if segment.type != "reply" or str(segment.data.get("id")) != str(event.reply.message_id):
+            if segment.type != "reply" or str(segment.data.get("id")) != str(event.reply.id):
                 continue
             original.pop(index)
             # 与 OneBot 适配器一致，仅清除紧邻回复段、指向原作者的自动 @。
@@ -149,20 +144,20 @@ def _has_explicit_bot_target(event: GroupMessageEvent) -> bool:
                 original.pop(index)
             break
     return any(
-        segment.type == "at" and str(segment.data.get("qq")) == str(event.self_id)
+        segment.type == "at" and str(segment.data.get("target")) == str(event.self_id)
         for segment in original
     )
 
 
-def _explicit_roast_target_id(event: GroupMessageEvent) -> str | None:
+def _explicit_roast_target_id(event: EventContext) -> str | None:
     """优先使用框架处理后的 @；多个不同目标或 @全体不自动猜测。"""
 
     target_ids: set[str] = set()
     for segment in event.message:
         if segment.type != "at":
             continue
-        user_id = str(segment.data.get("qq") or "")
-        if not user_id.isascii() or not user_id.isdecimal() or int(user_id) <= 0:
+        user_id = str(segment.data.get("target") or "")
+        if segment.data.get("flag") != "user" or not user_id:
             raise RoastTargetInputError("请 @ 一位具体群友，不能烤全体成员。")
         target_ids.add(user_id)
     if len(target_ids) > 1:
@@ -174,7 +169,7 @@ def _explicit_roast_target_id(event: GroupMessageEvent) -> str | None:
     return str(event.self_id) if _has_explicit_bot_target(event) else None
 
 
-async def resolve_roast_target(bot: Bot, event: GroupMessageEvent) -> RoastTarget:
+async def resolve_roast_target(bot: Bot, event: EventContext) -> RoastTarget:
     """按显式 @、回复、to_me 顺序解析唯一目标，并尽量补齐群名片。"""
 
     target_id = _explicit_roast_target_id(event)
@@ -193,9 +188,10 @@ async def resolve_roast_target(bot: Bot, event: GroupMessageEvent) -> RoastTarge
 
     if target_id:
         try:
-            member_info = await bot.get_group_member_info(group_id=event.group_id, user_id=int(target_id))
-            target_name = member_info.get("card") or member_info.get("nickname") or target_name
-            is_group_member = True
+            member_info = await get_member(bot, event.group_id, target_id)
+            if member_info:
+                target_name = member_info.nick or member_info.user.name or target_name
+                is_group_member = True
         except Exception as error:
             logger.debug(f"获取群成员信息失败: group={event.group_id} user={target_id} error={error}")
 
@@ -210,8 +206,8 @@ async def get_group_member_display_name(bot: Bot, group_id: int, user_id: str, d
     """按群名片优先获取成员展示名；接口失败时返回默认值，避免随机烤猪中断。"""
 
     try:
-        member_info = await bot.get_group_member_info(group_id=group_id, user_id=int(user_id))
-        return member_info.get("card") or member_info.get("nickname") or default
+        member_info = await get_member(bot, str(group_id), user_id)
+        return (member_info.nick or member_info.user.name) if member_info else default
     except Exception:
         return default
 
@@ -223,15 +219,10 @@ async def get_group_roll_candidates(bot: Bot, group_id: int, exclude_ids: set[st
     today_rolls = await store.get_daily_rolls(today)
 
     try:
-        response = await bot.call_api("get_group_member_list", group_id=group_id)
-        members = response.get("data") if isinstance(response, dict) else response
-        if not isinstance(members, list):
-            raise ValueError("get_group_member_list 返回格式无效")
-        member_ids = {
-            str(member.get("user_id"))
-            for member in members
-            if isinstance(member, dict) and member.get("user_id") is not None
-        }
+        members = await get_members(bot, str(group_id))
+        if not members:
+            raise GroupMemberLookupError("Adapter does not provide group members")
+        member_ids = {str(member.user.id) for member in members}
         return [uid for uid in today_rolls if uid in member_ids and uid not in exclude_ids]
     except Exception as error:
         logger.debug(f"获取群成员列表失败: group={group_id} error={error}")
@@ -246,10 +237,10 @@ def _find_event(args: tuple, kwargs: dict) -> Event | None:
     """从 matcher handler 的位置参数和关键字参数中寻找 OneBot 事件对象。"""
 
     event = kwargs.get("event")
-    if isinstance(event, Event):
+    if isinstance(event, EventContext):
         return event
     for arg in args:
-        if isinstance(arg, Event):
+        if isinstance(arg, EventContext):
             return arg
     return None
 

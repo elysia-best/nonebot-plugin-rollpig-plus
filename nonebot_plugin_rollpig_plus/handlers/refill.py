@@ -3,8 +3,7 @@ from __future__ import annotations
 import asyncio
 import random
 
-from nonebot import get_bot, on_command, on_notice
-from nonebot.adapters.onebot.v11 import Bot, Event, GroupMessageEvent, MessageSegment, NoticeEvent
+from ..platform import Bot, Event, EventContext, MessageSegment, RollpigEvent, on_command, group_target, send_to_event, send_to_target
 from nonebot.log import logger
 
 from ..helpers import (
@@ -48,7 +47,6 @@ cmd_roast_refill = on_command(
     rule=command_has_no_argument,
     block=True,
 )
-roast_refill_notice = on_notice(block=False, priority=5)
 
 # 短暂重试消息绑定，应对网络抖动。
 ROAST_REFILL_BIND_RETRY_DELAYS = (0.25, 0.75)
@@ -101,7 +99,7 @@ async def _handle_post_send_probe_error(
     request: GroupRoastRefillRequest,
     error: RoastRefillReactionError,
 ) -> bool:
-    """处理发消息后的 OneBot 异常，返回是否终止投票。"""
+    """处理投票消息创建后的能力异常，返回是否终止投票。"""
 
     if not error.message_missing and not error.capability_unsupported:
         # 临时网络异常不终止投票，留待后续 Notice 或命令重试验票。
@@ -121,7 +119,7 @@ async def _handle_post_send_probe_error(
         f"rollpig 烤箱续火投票无法继续: "
         f"request={request.request_id} reason={reason} error={error}"
     )
-    await bot.send_group_msg(group_id=int(request.group_id), message=text)
+    await send_to_target(group_target(str(request.group_id), bot), text, bot=bot)
     return True
 
 
@@ -211,10 +209,16 @@ async def _describe_existing_refill(
 @guard_group_enabled(cmd_roast_refill)
 @guard_store_errors(cmd_roast_refill)
 async def _(bot: Bot, event: Event):
-    if not isinstance(event, GroupMessageEvent):
+    if not isinstance(event, EventContext):
         await cmd_roast_refill.finish("烤箱续火只能在群聊中发起。")
         return
     group_id = str(event.group_id)
+    await cmd_roast_refill.finish(
+        MessageSegment.reply(event.message_id)
+        + "当前跨平台消息标准不提供通用表情回应投票能力，烤箱续火暂不可用。"
+    )
+    return
+
     date_str = rollpig_date_str()
 
     # ================================ 跨日旧申请恢复 ================================ #
@@ -311,9 +315,9 @@ async def _(bot: Bot, event: Event):
         return
 
     try:
-        send_result = await bot.send_group_msg(
-            group_id=event.group_id,
-            message=build_refill_created_message(
+        send_result = await send_to_event(
+            bot, event,
+            build_refill_created_message(
                 request,
                 resolve_roast_charge_max(),
                 manager_double_vote=(
@@ -344,15 +348,8 @@ async def _(bot: Bot, event: Event):
     if await _reconcile_after_bind(bot, bound):
         return
     if not reaction_added:
-        await bot.send_group_msg(group_id=event.group_id, message=pick_refill_reaction_hint())
+        await send_to_event(bot, event, pick_refill_reaction_hint())
+        logger.info("rollpig refill voting requires an adapter-provided reaction event; no reaction action was sent")
 
 
-@roast_refill_notice.handle()
-async def _(bot: Bot, event: NoticeEvent):
-    try:
-        await process_refill_notice(bot, event)
-    except CloudRoastRefillUnsupportedError:
-        return
-    except Exception as error:
-        # Notice 属于旁路事件，任何异常都不能影响其他插件的事件分发。
-        logger.warning(f"rollpig 烤箱续火 Notice 处理失败: error={error}")
+ # Voting result reconciliation is command-driven on adapters without a standard reaction event.

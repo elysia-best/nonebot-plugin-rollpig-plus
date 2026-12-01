@@ -8,7 +8,7 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 from nonebot import get_bots
-from nonebot.adapters.onebot.v11 import MessageSegment
+from .platform import MessageSegment, group_target, send_to_target
 from nonebot.log import logger
 
 from .card_renderer import render_pig_card_image
@@ -581,9 +581,9 @@ async def _prepare_reservation_message(outcome: RoastOutcome):
 
 
 async def _send_reservation_message(bot, reservation: RoastReservation, message) -> None:
-    """调用外部 OneBot 发送接口；调用前预约必须已经进入 sending。"""
+    """通过通用消息目标发送；调用前预约必须已经进入 sending。"""
 
-    await bot.send_group_msg(group_id=int(reservation.group_id), message=message)
+    await send_to_target(group_target(reservation.group_id, bot), message, bot=bot)
 
 
 async def _transition_waiting_notice(reservation: RoastReservation, action: str) -> bool:
@@ -616,17 +616,17 @@ async def _deliver_waiting_notices(bot, notices: tuple[RoastReservation, ...]) -
         if not await _transition_waiting_notice(reservation, "sending"):
             continue
         try:
-            result = await bot.send_group_msg(group_id=int(reservation.group_id), message=message)
+            result = await send_to_target(group_target(reservation.group_id, bot), message, bot=bot)
         except Exception as error:
             # 与烧烤结果一样，外部发送报错可能发生在消息送达后，保留 sending 防止刷屏。
             logger.error(f"rollpig 等待提示发送结果不确定: reservation={reservation.reservation_id} error={error}")
             continue
         await _transition_waiting_notice(reservation, "sent")
         try:
-            if isinstance(result, dict) and result.get("message_id"):
+            if getattr(result, "msg_ids", None):
                 await store.bind_roast_reservation_message(
                     reservation_id=reservation.reservation_id, bot_id=reservation.delivery_bot_id,
-                    group_id=reservation.group_id, message_id=str(result["message_id"]), date_str=reservation.date_str,
+                    group_id=reservation.group_id, message_id=str(result.msg_ids[0]), date_str=reservation.date_str,
                 )
         except Exception as error:
             logger.warning(f"rollpig 等待提示关联未保存，仍可通过烤群友加入: reservation={reservation.reservation_id} error={error}")
@@ -703,7 +703,7 @@ async def deliver_ready_reservations(delivery_bot_id: str) -> ReservationDeliver
             continue
 
         # ================================ 不可判定的外部发送阶段 ================================ #
-        # 状态推进与 OneBot 发送无法组成同一事务。先在独立事务进入 sending，再立即
+        # 状态推进与外部消息发送无法组成同一事务。先在独立事务进入 sending，再立即
         # 调用外部接口；此后的异常可能发生在消息已送达之后，绝不能自动 release。
         try:
             updated = await _mark_sending_with_retry(reservation)

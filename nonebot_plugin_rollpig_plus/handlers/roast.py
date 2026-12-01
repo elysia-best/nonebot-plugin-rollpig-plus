@@ -1,7 +1,6 @@
 import random
 
-from nonebot import on_command, on_message
-from nonebot.adapters.onebot.v11 import Bot, Event, GroupMessageEvent, MessageSegment
+from ..platform import Bot, Event, EventContext, MessageSegment, RollpigEvent, on_command
 from nonebot.log import logger
 from nonebot.matcher import Matcher
 
@@ -75,14 +74,13 @@ def _register_preparation_owner(preparation, current_bot_id: str) -> None:
 # ================================ 回复预约通知加入 ================================ #
 
 
-def _is_reservation_reply(event: GroupMessageEvent) -> bool:
+def _is_reservation_reply(event: RollpigEvent) -> bool:
     """只接收回复当前 Bot 的完整短语，避免抢占普通聊天和其他 Bot。"""
     return bool(
         event.reply
-        and str(event.reply.sender.user_id) == str(event.self_id)
         and event.get_plaintext().strip() in {"加入", "加入预约", "加入烤猪"}
         and all(segment.type in {"text", "reply"} or (
-            segment.type == "at" and str(segment.data.get("qq")) == str(event.self_id)
+            segment.type == "at" and str(segment.data.get("target")) == str(event.self_id)
         ) for segment in event.get_message())
     )
 
@@ -116,18 +114,20 @@ async def _send_reservation_notice(matcher, event, preparation, *, attacker_name
     await matcher.finish()
 
 
-cmd_join_reservation = on_message(rule=_is_reservation_reply, block=False)
+cmd_join_reservation = on_command("加入预约", block=False)
 
 
 @cmd_join_reservation.handle()
 @guard_group_enabled(cmd_join_reservation)
 @guard_store_errors(cmd_join_reservation)
-async def _join_reservation_reply(matcher: Matcher, event: GroupMessageEvent):
+async def _join_reservation_reply(matcher: Matcher, event: RollpigEvent):
     """复用预约加入结果文案，新通知也保存关联，允许连续回复加入。"""
+    if not event.reply:
+        return
     name = get_event_user_name(event)
     try:
         preparation = await store.join_roast_reservation_by_message(
-            bot_id=str(event.self_id), group_id=str(event.group_id), message_id=str(event.reply.message_id),
+            bot_id=str(event.self_id), group_id=str(event.group_id), message_id=str(event.reply.id),
             attacker_id=str(event.user_id), attacker_name=name,
         )
     except CloudReservationUnsupportedError:
@@ -154,7 +154,7 @@ def _classify_roast_target(attacker_id: str, target_id: str, bot_id: str) -> str
     return "member"
 
 
-async def _finish_unrolled_attacker_attempt(matcher, event: GroupMessageEvent, attacker_name: str, force_mode):
+async def _finish_unrolled_attacker_attempt(matcher, event: RollpigEvent, attacker_name: str, force_mode):
     """处理未抽猪玩家的烤群友惩罚（首次警告，二次反噬）。"""
 
     try:
@@ -185,7 +185,7 @@ async def _finish_unrolled_attacker_attempt(matcher, event: GroupMessageEvent, a
 
 async def _load_attacker_pig_or_finish(
     matcher,
-    event: GroupMessageEvent,
+    event: RollpigEvent,
     attacker_name: str,
     force_mode,
 ):
@@ -283,13 +283,13 @@ cmd_roast_member = on_command(
     block=True,
 )
 
-cmd_roast_member_leading_at = on_message(rule=leading_at_roast_has_valid_command, block=False)
+cmd_roast_member_leading_at = None
 
 
 # ================================ 指定目标烧烤共用流程 ================================ #
 
 
-async def _handle_member_roast(matcher: Matcher, bot: Bot, event: GroupMessageEvent):
+async def _handle_member_roast(matcher: Matcher, bot: Bot, event: RollpigEvent):
     """两种命令入口共用目标校验、扣次、预约与加餐结算，避免重复执行。"""
 
     attacker_id = str(event.user_id)
@@ -520,26 +520,16 @@ async def _handle_member_roast(matcher: Matcher, bot: Bot, event: GroupMessageEv
 @cmd_roast_member.handle()
 @guard_group_enabled(cmd_roast_member)
 @guard_store_errors(cmd_roast_member)
-async def _roast_member_command(matcher: Matcher, bot: Bot, event: GroupMessageEvent):
+async def _roast_member_command(matcher: Matcher, bot: Bot, event: RollpigEvent):
     """保留原有命令、加急别名及后门参数，只替换共享执行入口。"""
 
-    await _handle_member_roast(matcher, bot, event)
-
-
-@cmd_roast_member_leading_at.handle()
-@guard_group_enabled(cmd_roast_member_leading_at)
-@guard_store_errors(cmd_roast_member_leading_at)
-async def _roast_member_leading_at(matcher: Matcher, bot: Bot, event: GroupMessageEvent):
-    """明确命中前置 At 命令后才停止传播，使用当前 matcher 实例。"""
-
-    matcher.stop_propagation()
     await _handle_member_roast(matcher, bot, event)
 
 
 # ================================ 随机烤目标预检 ================================ #
 
 
-async def _load_random_roast_context_or_finish(matcher, bot: Bot, event: GroupMessageEvent, attacker_name: str):
+async def _load_random_roast_context_or_finish(matcher, bot: Bot, event: RollpigEvent, attacker_name: str):
     """先确认群内存在可选目标，再检查攻击者并记录未抽猪违规。"""
 
     attacker_id = str(event.user_id)
@@ -576,7 +566,7 @@ cmd_random_roast = on_command(
 @cmd_random_roast.handle()
 @guard_group_enabled(cmd_random_roast)
 @guard_store_errors(cmd_random_roast)
-async def _(bot: Bot, event: GroupMessageEvent):
+async def _(bot: Bot, event: RollpigEvent):
     attacker_id = str(event.user_id)
     attacker_name = event.sender.card or event.sender.nickname
     group_id = str(event.group_id)

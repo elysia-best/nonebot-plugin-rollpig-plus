@@ -6,6 +6,8 @@ from nonebot.plugin import PluginMetadata
 # 定时任务也需要 apscheduler 提前完成插件注册，避免商店/静态审核误判。
 require("nonebot_plugin_localstore")
 require("nonebot_plugin_apscheduler")
+require("nonebot_plugin_alconna")
+require("nonebot_plugin_uninfo")
 
 # 本地模块（在 require() 之后 import）
 # 导入 jobs 即注册定时任务与生命周期回调；这些 import 不能移动到 require() 之前。
@@ -41,7 +43,7 @@ __plugin_meta__ = PluginMetadata(
     """,
     type="application",
     homepage="https://github.com/Felis2026/nonebot-plugin-rollpig-plus",
-    supported_adapters={"~onebot.v11"},
+    supported_adapters=None,
     config=Config,
 )
 

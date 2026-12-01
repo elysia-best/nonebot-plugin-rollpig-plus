@@ -7,8 +7,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from nonebot.adapters.onebot.v11 import Bot, Message, MessageSegment
-from nonebot.adapters.onebot.v11.exception import ActionFailed
+from .platform import Bot, Message, MessageSegment
+from .platform import get_members, group_target, send_to_target
+
 from nonebot.log import logger
 
 from .runtime import ROLLPIG_TIMEZONE, is_group_rollpig_enabled, resolve_roast_charge_max
@@ -57,9 +58,9 @@ class RoastRefillReactionError(RuntimeError):
 
 
 def _reaction_error_info(error: object) -> dict[str, object] | None:
-    """只提取 OneBot ActionFailed 或 API 响应中的结构化错误字段。"""
+    """从异常对象中提取可用的结构化错误字段。"""
 
-    if isinstance(error, ActionFailed):
+    if error.__class__.__name__ == "ActionFailed":
         return dict(error.info)
     if isinstance(error, dict):
         return dict(error)
@@ -67,7 +68,7 @@ def _reaction_error_info(error: object) -> dict[str, object] | None:
 
 
 def _reaction_error_flags(error: object) -> tuple[bool, bool]:
-    """仅凭结构化 OneBot 信号判断终态；未知异常必须保持投票可重试。"""
+    """仅凭结构化错误信号判断终态；未知异常必须保持投票可重试。"""
 
     info = _reaction_error_info(error)
     if info is None:
@@ -104,21 +105,15 @@ def _reaction_error_flags(error: object) -> tuple[bool, bool]:
             "未实现该接口",
         )
     )
-    # 部分 OneBot 实现只返回“方法不存在”类 retcode 和动作名，没有稳定 wording。
-    # 仅在两者同时出现时判为能力缺失，避免代理层的普通 404 被误杀为不支持。
-    try:
-        retcode = int(info.get("retcode"))
-    except (TypeError, ValueError):
-        retcode = 0
-    if retcode in {-32601, 404, 1404} and "fetch_emoji_like" in lowered:
-        capability_unsupported = True
     return message_missing, capability_unsupported
 
 
 def extract_message_id(send_result: Any) -> str:
-    """兼容 OneBot 直接整数和标准 `{message_id}` 返回。"""
+    """从 Alconna 回执或兼容字典中提取消息 ID。"""
 
-    if isinstance(send_result, dict):
+    if getattr(send_result, "msg_ids", None):
+        value = send_result.msg_ids[0]
+    elif isinstance(send_result, dict):
         value = send_result.get("message_id")
     else:
         value = send_result
@@ -126,24 +121,14 @@ def extract_message_id(send_result: Any) -> str:
 
 
 async def add_refill_reaction(bot: Bot, message_id: str) -> bool:
-    """给投票消息贴 QQ「续标识」；失败只影响引导，不直接判整场失败。"""
+    """通用适配器没有标准的消息反应写入能力。"""
 
-    try:
-        await bot.call_api(
-            "set_msg_emoji_like",
-            message_id=message_id,
-            emoji_id=ROAST_REFILL_EMOJI_ID,
-            set=True,
-        )
-        return True
-    except Exception as error:
-        logger.warning(f"rollpig 烤箱续火自动添加续标识失败: message={message_id} error={error}")
-        return False
+    return False
 
 
 def _reaction_payload(value: Any) -> dict:
     if not isinstance(value, dict):
-        raise RoastRefillReactionError("fetch_emoji_like 返回格式无效")
+        raise RoastRefillReactionError("reaction payload format is invalid")
     nested = value.get("data")
     return nested if isinstance(nested, dict) else value
 
@@ -153,81 +138,27 @@ def _is_truthy(value: Any) -> bool:
 
 
 async def fetch_refill_reactors(bot: Bot, message_id: str) -> set[str]:
-    """分页读取续标识用户列表；QQ raw count 从不作为业务真值。"""
+    """通用适配器没有标准的消息反应读取能力，避免调用平台私有 API。"""
 
-    user_ids: set[str] = set()
-    cookie = ""
-    seen_cookies: set[str] = set()
-    for _ in range(ROAST_REFILL_FETCH_MAX_PAGES):
-        try:
-            response = await bot.call_api(
-                "fetch_emoji_like",
-                message_id=message_id,
-                emojiId=ROAST_REFILL_EMOJI_ID,
-                emojiType=ROAST_REFILL_EMOJI_TYPE,
-                count=ROAST_REFILL_FETCH_PAGE_SIZE,
-                cookie=cookie,
-            )
-        except Exception as error:
-            error_message = str(error)
-            missing, unsupported = _reaction_error_flags(error)
-            raise RoastRefillReactionError(
-                error_message,
-                message_missing=missing,
-                capability_unsupported=unsupported,
-            ) from error
-
-        payload = _reaction_payload(response)
-        result_code = payload.get("result")
-        if result_code not in {None, 0, "0"}:
-            error_message = str(payload.get("errMsg") or payload.get("message") or result_code)
-            missing, unsupported = _reaction_error_flags(payload)
-            raise RoastRefillReactionError(
-                error_message,
-                message_missing=missing,
-                capability_unsupported=unsupported,
-            )
-        likes = payload.get("emojiLikesList", [])
-        if not isinstance(likes, list):
-            raise RoastRefillReactionError("fetch_emoji_like 缺少 emojiLikesList")
-        for item in likes:
-            if not isinstance(item, dict):
-                continue
-            user_id = item.get("tinyId") or item.get("tiny_id") or item.get("user_id")
-            if user_id:
-                user_ids.add(str(user_id))
-
-        if _is_truthy(payload.get("isLastPage")):
-            break
-        next_cookie = str(payload.get("cookie") or "")
-        if not next_cookie or next_cookie == cookie or next_cookie in seen_cookies:
-            break
-        seen_cookies.add(next_cookie)
-        cookie = next_cookie
-    return user_ids
+    raise RoastRefillReactionError(
+        "message reactions are not available through the generic adapter interface",
+        capability_unsupported=True,
+    )
 
 
 async def fetch_refill_group_members(bot: Bot, group_id: str) -> dict[str, str]:
     """读取当前群成员及角色，供退群过滤和管理员双票共同使用。"""
 
     try:
-        response = await bot.call_api("get_group_member_list", group_id=int(group_id))
+        response = await get_members(bot, group_id)
     except Exception as error:
         raise RoastRefillReactionError(f"群成员名单读取失败: {error}") from error
 
-    if isinstance(response, dict) and isinstance(response.get("data"), list):
-        members = response["data"]
-    else:
-        members = response
-    if not isinstance(members, list):
-        raise RoastRefillReactionError("get_group_member_list 返回格式无效")
+    if not response:
+        raise RoastRefillReactionError("Adapter does not provide group members")
     member_roles: dict[str, str] = {}
-    for item in members:
-        if not isinstance(item, dict):
-            continue
-        user_id = item.get("user_id") or item.get("userId") or item.get("uin")
-        if user_id:
-            member_roles[str(user_id)] = str(item.get("role") or "member").lower()
+    for item in response:
+        member_roles[str(item.user.id)] = str(item.role.name if item.role else "member").lower()
     return member_roles
 
 
@@ -466,15 +397,18 @@ async def reconcile_refill_request(
         and result.request is not None
         and is_group_rollpig_enabled(result.request.group_id)
     ):
-        await bot.send_group_msg(
-            group_id=int(result.request.group_id),
-            message=format_refill_success(
+        try:
+            await send_to_target(
+                group_target(str(result.request.group_id), bot),
+                format_refill_success(
                 result.request,
                 votes=result.effective_votes,
                 benefited=len(result.benefited_user_ids),
                 max_charges=max_charges,
-            ),
-        )
+                ), bot=bot,
+            )
+        except Exception as error:
+            logger.warning(f"rollpig refill result delivery failed: group={result.request.group_id} error={error}")
     return result
 
 

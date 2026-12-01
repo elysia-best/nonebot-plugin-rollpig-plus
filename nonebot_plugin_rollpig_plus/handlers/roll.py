@@ -1,10 +1,8 @@
 import random
 
-from nonebot import on_command
-from nonebot.adapters.onebot.v11 import Bot, Event, GroupMessageEvent, Message, MessageSegment
+from ..platform import Bot, Event, EventContext, Message, MessageSegment, RollpigEvent, on_command, AlconnaArg
 from nonebot.log import logger
 from nonebot.matcher import Matcher
-from nonebot.params import CommandArg
 
 from ..roll_flow import (
     RECORDED_PIG_RESOURCE_MISSING_TEXT,
@@ -124,12 +122,12 @@ cmd_roll = on_command("随机小猪", block=True)
 
 @cmd_roll.handle()
 @guard_group_enabled(cmd_roll)
-async def _(bot: Bot, event: Event, args: Message = CommandArg()):
+async def _(bot: Bot, event: Event, args: str = AlconnaArg("arg")):
     if not await pighub_service.ensure_ready():
         await cmd_roll.finish("连不上 PigHub，请稍后再试。")
         return
 
-    text = args.extract_plain_text().strip()
+    text = args.strip()
     try:
         count = int(text) if text else 1
     except ValueError:
@@ -152,7 +150,7 @@ async def _(bot: Bot, event: Event, args: Message = CommandArg()):
         return
 
     # 私聊不支持合并转发，降级为单张
-    if not isinstance(event, GroupMessageEvent):
+    if not isinstance(event, EventContext):
         await cmd_roll.finish(
             MessageSegment.reply(event.message_id)
             + "私聊暂不支持多张连发，先给你一张：\n"
@@ -181,7 +179,8 @@ async def _(bot: Bot, event: Event, args: Message = CommandArg()):
         return
 
     try:
-        await bot.send_group_forward_msg(group_id=event.group_id, messages=messages)
+        for message in messages:
+            await cmd_roll.send(message["data"]["content"])
     except Exception as error:
         # OneBot 合并转发会让接入端预取远程图片；PigHub 抖动或图片过慢时可能超时。
         # 显式告诉用户当前外部图源或转发链路超时。
@@ -197,12 +196,12 @@ cmd_find = on_command("找猪", aliases={"搜猪"}, block=True)
 
 @cmd_find.handle()
 @guard_group_enabled(cmd_find)
-async def _(bot: Bot, event: Event, args: Message = CommandArg()):
+async def _(bot: Bot, event: Event, args: str = AlconnaArg("arg")):
     if not await pighub_service.ensure_ready():
         await cmd_find.finish("连不上 PigHub，请稍后再试。")
         return
 
-    keyword = args.extract_plain_text().strip()
+    keyword = args.strip()
     if not keyword:
         await cmd_find.finish("请加上关键词，如：/找猪 玩偶")
         return
@@ -212,7 +211,7 @@ async def _(bot: Bot, event: Event, args: Message = CommandArg()):
         await cmd_find.finish(f"没找到叫「{keyword}」的猪。")
         return
 
-    if isinstance(event, GroupMessageEvent):
+    if isinstance(event, EventContext):
         messages = []
         count = min(len(found_pigs), 10)
         for i in range(count):
@@ -232,7 +231,8 @@ async def _(bot: Bot, event: Event, args: Message = CommandArg()):
             await cmd_find.finish("搜索结果数据异常，请稍后再试。")
             return
         try:
-            await bot.send_group_forward_msg(group_id=event.group_id, messages=messages)
+            for message in messages:
+                await cmd_find.send(message["data"]["content"])
         except Exception as error:
             # 群转发失败时必须显式回消息；否则用户只会看到“找猪没反应”。
             logger.warning(f"找猪合并转发超时: keyword={keyword}, error={error}")

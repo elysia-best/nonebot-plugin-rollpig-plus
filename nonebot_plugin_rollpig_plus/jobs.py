@@ -10,8 +10,8 @@ from contextlib import suppress
 from dataclasses import replace
 
 from nonebot import get_bots, get_driver
-from nonebot.adapters.onebot.v11 import Bot, MessageSegment
-from nonebot.adapters.onebot.v11.exception import ActionFailed
+from .platform import Bot, MessageSegment, group_target, send_to_target, get_group_scenes, get_members
+
 from nonebot.log import logger
 from nonebot_plugin_apscheduler import scheduler
 import nonebot_plugin_localstore as localstore
@@ -248,21 +248,17 @@ async def resolve_daily_report_bots(group_ids: list[str]) -> dict[str, Bot]:
     unresolved = {str(group_id) for group_id in group_ids if group_id}
     resolved: dict[str, Bot] = {}
     bots = sorted(get_bots().items(), key=lambda item: str(item[0]))
-    fallback_bots: list[tuple[str, Bot]] = []
     if not bots:
         return resolved
 
-    # 优先批量读取群列表
+    # Discover routable group scenes through Uninfo.
     for self_id, bot in bots:
         try:
-            visible_group_ids = _group_ids_from_response(await bot.get_group_list())
+            visible_group_ids = {str(scene.id) for scene in await get_group_scenes(bot)}
         except Exception as error:
-            logger.warning(f"[猪圈日报] Bot 群列表读取失败，准备逐群确认: bot={self_id} error={error}")
-            fallback_bots.append((self_id, bot))
+            logger.warning(f"[猪圈日报] Uninfo 群场景读取失败: bot={self_id} error={error}")
             continue
         if visible_group_ids is None:
-            logger.warning(f"[猪圈日报] Bot 群列表格式无效，准备逐群确认: bot={self_id}")
-            fallback_bots.append((self_id, bot))
             continue
         for group_id in sorted(unresolved & visible_group_ids):
             resolved[group_id] = bot
@@ -270,27 +266,8 @@ async def resolve_daily_report_bots(group_ids: list[str]) -> dict[str, Bot]:
         if not unresolved:
             return resolved
 
-    # 成功读取的群列表已经给出明确成员范围，不能再用旧群资料把退群 Bot 捞回来。
-    # 只有列表不可用时才实时确认 Bot 本人的成员身份；群资料可查询不代表仍在群。
     for group_id in sorted(unresolved):
-        for self_id, bot in fallback_bots:
-            try:
-                member = await bot.get_group_member_info(
-                    group_id=int(group_id), user_id=int(bot.self_id), no_cache=True,
-                )
-            except Exception:
-                continue
-            if isinstance(member, dict) and isinstance(member.get("data"), dict):
-                member = member["data"]
-            if not isinstance(member, dict) or (
-                str(member.get("group_id")) != group_id
-                or str(member.get("user_id")) != str(bot.self_id)
-            ):
-                continue
-            resolved[group_id] = bot
-            break
-        if group_id not in resolved:
-            logger.error(f"[猪圈日报] 没有在线 Bot 能确认目标群，已跳过投递: group={group_id}")
+        logger.error(f"[猪圈日报] 没有通过 Uninfo 定位目标群的在线 Bot，已跳过投递: group={group_id}")
     return resolved
 
 
@@ -311,14 +288,14 @@ async def load_daily_group_member_names(bot: Bot, group_id: str) -> dict[str, st
     """每群只读取一次成员列表；失败时由事件快照姓名和用户 ID 继续降级。"""
 
     try:
-        response = await bot.get_group_member_list(group_id=int(group_id), no_cache=False)
+        response = await get_members(bot, group_id)
     except Exception as error:
         logger.warning(f"[猪圈日报] 群成员昵称读取失败，继续使用事件快照: group={group_id} error={error}")
         return {}
     names: dict[str, str] = {}
-    for item in _group_member_rows(response):
-        user_id = str(item.get("user_id") or item.get("userId") or "").strip()
-        display_name = str(item.get("card") or item.get("nickname") or "").strip()
+    for item in response:
+        user_id = str(item.user.id).strip()
+        display_name = str(item.nick or item.user.name or "").strip()
         if user_id and display_name:
             names[user_id] = display_name
     return names
@@ -875,7 +852,7 @@ def _daily_report_error_summary(error: Exception) -> str:
 def _is_retryable_daily_report_send_failure(error: Exception) -> bool:
     """只把 NapCat 明确返回的富媒体传输失败视为确认未发送。"""
 
-    if not isinstance(error, ActionFailed):
+    if not error.__class__.__name__ == "ActionFailed":
         return False
     details = " ".join(
         str(error.info.get(key) or "")
@@ -1006,14 +983,14 @@ async def _deliver_daily_report_claim(
         if not await store.transition_daily_report_delivery(claim, "sending"):
             raise CloudStoreError("日报发送意图未获 Cloud 确认")
         sending_started = True
-        response = await bot.send_group_msg(
-            group_id=int(group_id),
-            message=MessageSegment.image(rendered.data),
+        receipt = await send_to_target(
+            group_target(str(group_id), bot),
+            MessageSegment.image(rendered.data), bot=bot,
         )
         if not await store.transition_daily_report_delivery(
             claim,
             "sent",
-            message_id=_daily_report_message_id(response),
+            message_id=str(receipt.msg_ids[0]) if getattr(receipt, "msg_ids", None) else "",
         ):
             raise CloudStoreError("日报发送完成状态未获 Cloud 确认")
         return True, True, "", "sent"
