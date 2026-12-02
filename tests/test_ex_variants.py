@@ -212,7 +212,10 @@ class StrictCardRendererTests(ExVariantFixtureMixin, unittest.IsolatedAsyncioTes
         for segment in message:
             if segment.type != "image":
                 continue
-            image_file = str(segment.data["file"])
+            raw = getattr(segment, "raw", None)
+            if raw is not None:
+                return bytes(raw)
+            image_file = str(getattr(segment, "url", ""))
             if not image_file.startswith("base64://"):
                 raise AssertionError(f"测试消息没有使用内嵌图片: {image_file}")
             return base64.b64decode(image_file.removeprefix("base64://"))

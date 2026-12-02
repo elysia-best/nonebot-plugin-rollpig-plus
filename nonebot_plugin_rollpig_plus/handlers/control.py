@@ -26,7 +26,7 @@ async def _(bot: Bot, event: Event):
     """查本群最近一期封版卡，不触发自动投递或保护结算。"""
 
     reply = _event_reply(event)
-    if not isinstance(event, EventContext):
+    if not isinstance(event, EventContext) or not event.group_id:
         await cmd_daily_report_card.finish(reply + "请在群里发送「猪圈日报」。")
         return
 

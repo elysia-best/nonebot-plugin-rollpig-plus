@@ -8,7 +8,9 @@ from pathlib import Path
 from typing import Any
 
 from .platform import Bot, Message, MessageSegment
-from .platform import get_members, group_target, send_to_target
+from .platform import (
+    add_reaction_to_event, get_members, get_reaction_users, group_target, send_to_target,
+)
 
 from nonebot.log import logger
 
@@ -120,10 +122,14 @@ def extract_message_id(send_result: Any) -> str:
     return str(value) if value not in {None, ""} else ""
 
 
-async def add_refill_reaction(bot: Bot, message_id: str) -> bool:
-    """通用适配器没有标准的消息反应写入能力。"""
+async def add_refill_reaction(bot: Bot, message_id: str, event: Any | None = None) -> bool:
+    """Use Alconna's unified message-reaction API to add the vote marker."""
 
-    return False
+    try:
+        return await add_reaction_to_event(bot, event, message_id, ROAST_REFILL_EMOJI_ID)
+    except Exception as error:
+        logger.warning(f"rollpig refill reaction add failed: message={message_id} error={error}")
+        return False
 
 
 def _reaction_payload(value: Any) -> dict:
@@ -138,12 +144,17 @@ def _is_truthy(value: Any) -> bool:
 
 
 async def fetch_refill_reactors(bot: Bot, message_id: str) -> set[str]:
-    """通用适配器没有标准的消息反应读取能力，避免调用平台私有 API。"""
+    """Read voters through the registered optional adapter capability."""
 
-    raise RoastRefillReactionError(
-        "message reactions are not available through the generic adapter interface",
-        capability_unsupported=True,
-    )
+    try:
+        return await get_reaction_users(bot, message_id, ROAST_REFILL_EMOJI_ID)
+    except NotImplementedError as error:
+        raise RoastRefillReactionError(str(error), capability_unsupported=True) from error
+    except Exception as error:
+        message_missing, unsupported = _reaction_error_flags(error)
+        raise RoastRefillReactionError(
+            str(error), message_missing=message_missing, capability_unsupported=unsupported,
+        ) from error
 
 
 async def fetch_refill_group_members(bot: Bot, group_id: str) -> dict[str, str]:
@@ -254,7 +265,7 @@ def build_refill_created_message(
     *,
     manager_double_vote: bool = True,
 ) -> Message:
-    """按图片在前、申请文案在后的顺序构造消息；图片内嵌以兼容跨容器 OneBot。"""
+    # Adapter-neutral behavior; names are resolved through Alconna and Uninfo.
 
     return MessageSegment.image(ROAST_REFILL_IMAGE_PATH.read_bytes()) + MessageSegment.text(
         format_refill_created(
@@ -327,20 +338,6 @@ def pick_refill_reaction_hint() -> str:
     return random.choice(ROAST_REFILL_REACTION_HINT_TEXTS)
 
 
-# ================================ Notice 结算 ================================ #
-
-def is_refill_notice(event: Any) -> bool:
-    if getattr(event, "notice_type", "") != "group_msg_emoji_like":
-        return False
-    likes = getattr(event, "likes", None)
-    if not isinstance(likes, list):
-        return False
-    return any(
-        isinstance(item, dict) and str(item.get("emoji_id") or "") == ROAST_REFILL_EMOJI_ID
-        for item in likes
-    )
-
-
 async def reconcile_refill_request(
     bot: Bot,
     request: GroupRoastRefillRequest,
@@ -410,34 +407,3 @@ async def reconcile_refill_request(
         except Exception as error:
             logger.warning(f"rollpig refill result delivery failed: group={result.request.group_id} error={error}")
     return result
-
-
-async def process_refill_notice(bot: Bot, event: Any) -> None:
-    """Notice 只唤醒校验；最终名单、资格与一次性状态迁移都重新从后端确认。"""
-
-    if not is_refill_notice(event):
-        return
-    group_id = str(getattr(event, "group_id", "") or "")
-    message_id = str(getattr(event, "message_id", "") or "")
-    if not group_id or not message_id:
-        return
-
-    request = await find_group_roast_refill(
-        group_id,
-        message_id=message_id,
-        reference_ts=getattr(event, "time", None),
-    )
-    if (
-        request is None
-        or request.message_id != message_id
-        or request.delivery_bot_id != str(bot.self_id)
-    ):
-        return
-    try:
-        # reaction 原始人数尚未达到门槛时必然无法通过，跳过昂贵的群成员与日活读取。
-        await reconcile_refill_request(bot, request, fast_below_threshold=True)
-    except RoastRefillReactionError as error:
-        logger.warning(f"rollpig 烤箱续火验票失败: request={request.request_id} error={error}")
-        if error.message_missing or error.capability_unsupported:
-            reason = "message_missing" if error.message_missing else "reaction_unsupported"
-            await store.fail_group_roast_refill(request.request_id, message_id, reason)

@@ -1,9 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import datetime as dt
 import random
 
-from ..platform import Bot, Event, EventContext, MessageSegment, RollpigEvent, on_command, group_target, send_to_event, send_to_target
+from ..platform import (
+    Bot, Event, EventContext, MessageSegment, RollpigEvent, on_command,
+    group_target, send_to_event, send_to_target,
+)
 from nonebot.log import logger
 
 from ..helpers import (
@@ -22,7 +26,6 @@ from ..roast_refill import (
     get_refill_eligible_users,
     pick_refill_reaction_hint,
     pick_refill_unsupported_text,
-    process_refill_notice,
     reconcile_refill_request,
 )
 from ..runtime import resolve_roast_charge_max, rollpig_date_str
@@ -50,6 +53,46 @@ cmd_roast_refill = on_command(
 
 # 短暂重试消息绑定，应对网络抖动。
 ROAST_REFILL_BIND_RETRY_DELAYS = (0.25, 0.75)
+_refill_poll_tasks: dict[str, asyncio.Task] = {}
+REFILL_POLL_INTERVAL_SECONDS = 5.0
+
+
+async def _poll_refill_request(bot: Bot, request: GroupRoastRefillRequest) -> None:
+    """Poll the adapter reaction-reader capability until the vote completes or expires."""
+
+    try:
+        while True:
+            try:
+                result = await reconcile_refill_request(bot, request)
+            except RoastRefillReactionError as error:
+                if error.message_missing or error.capability_unsupported:
+                    await _handle_post_send_probe_error(bot, request, error)
+                    return
+                logger.warning(
+                    f"rollpig refill vote poll failed temporarily: request={request.request_id} error={error}"
+                )
+            else:
+                if result.status != "pending":
+                    return
+            try:
+                expires_at = dt.datetime.fromisoformat(request.expires_at)
+                now = dt.datetime.now(expires_at.tzinfo)
+                if now >= expires_at:
+                    return
+            except (TypeError, ValueError):
+                return
+            await asyncio.sleep(REFILL_POLL_INTERVAL_SECONDS)
+    finally:
+        _refill_poll_tasks.pop(request.request_id, None)
+
+
+def _start_refill_poll(bot: Bot, request: GroupRoastRefillRequest) -> None:
+    previous = _refill_poll_tasks.get(request.request_id)
+    if previous and not previous.done():
+        return
+    _refill_poll_tasks[request.request_id] = asyncio.create_task(
+        _poll_refill_request(bot, request), name=f"rollpig-refill-{request.request_id}"
+    )
 
 
 def _can_start_refill(user_id: str, eligible_user_ids: set[str] | frozenset[str]) -> bool:
@@ -213,12 +256,6 @@ async def _(bot: Bot, event: Event):
         await cmd_roast_refill.finish("烤箱续火只能在群聊中发起。")
         return
     group_id = str(event.group_id)
-    await cmd_roast_refill.finish(
-        MessageSegment.reply(event.message_id)
-        + "当前跨平台消息标准不提供通用表情回应投票能力，烤箱续火暂不可用。"
-    )
-    return
-
     date_str = rollpig_date_str()
 
     # ================================ 跨日旧申请恢复 ================================ #
@@ -342,14 +379,12 @@ async def _(bot: Bot, event: Event):
         await cmd_roast_refill.finish(MessageSegment.reply(event.message_id) + "投票消息状态绑定失败，本轮申请已停止。")
         return
 
-    reaction_added = await add_refill_reaction(bot, message_id)
+    reaction_added = await add_refill_reaction(bot, message_id, event.raw_event)
     # 绑定重试期间的 reaction Notice 无法匹配未绑定申请；绑定成功后立即走
     # 完整验票，既完成能力探测，也补结算这个窗口内已经到齐的票。
     if await _reconcile_after_bind(bot, bound):
         return
+    _start_refill_poll(bot, bound)
     if not reaction_added:
         await send_to_event(bot, event, pick_refill_reaction_hint())
         logger.info("rollpig refill voting requires an adapter-provided reaction event; no reaction action was sent")
-
-
- # Voting result reconciliation is command-driven on adapters without a standard reaction event.

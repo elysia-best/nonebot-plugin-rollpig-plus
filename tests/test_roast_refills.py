@@ -9,8 +9,6 @@ from unittest.mock import AsyncMock, patch
 
 import httpx
 import nonebot
-from nonebot.adapters.onebot.v11 import NoticeEvent
-from nonebot.adapters.onebot.v11.exception import ActionFailed
 from nonebot.plugin import get_plugin
 
 try:
@@ -399,111 +397,59 @@ class RoastRefillReactionTests(unittest.IsolatedAsyncioTestCase):
             message = roast_refill.build_refill_created_message(request, max_charges=4)
 
         self.assertTrue(roast_refill.ROAST_REFILL_IMAGE_PATH.is_file())
-        self.assertEqual([segment.type for segment in message], ["image", "text"])
-        self.assertTrue(message[0].data["file"].startswith("base64://"))
-        self.assertIn("4 / 4", message[1].data["text"])
-        self.assertFalse(message[1].data["text"].startswith("\n"))
+        self.assertEqual([segment.__class__.__name__ for segment in message], ["Image", "Text"])
+        self.assertTrue(message[0].raw)
+        self.assertIn("4 / 4", message.extract_plain_text())
+        self.assertFalse(message.extract_plain_text().startswith("\n"))
 
     def test_refill_multiline_texts_do_not_insert_blank_lines(self):
         for template in (*roast_refill.ROAST_REFILL_CREATED_TEXTS, *roast_refill.ROAST_REFILL_SUCCESS_TEXTS):
             self.assertNotIn("\n\n", template)
 
-    async def test_fetch_reactors_uses_napcat_fields_and_paginates(self):
-        bot = SimpleNamespace(call_api=AsyncMock(side_effect=[
-            {
-                "emojiLikesList": [{"tinyId": "a"}, {"tinyId": "bot"}],
-                "cookie": "next",
-                "isLastPage": False,
-            },
-            {
-                "emojiLikesList": [{"tinyId": "b"}, {"tinyId": "a"}],
-                "cookie": "",
-                "isLastPage": True,
-            },
-        ]))
+    async def test_fetch_reactors_uses_registered_adapter_reader(self):
+        from nonebot_plugin_rollpig_plus.platform import register_reaction_reader
+
+        async def reader(bot, message_id, emoji):
+            self.assertEqual((message_id, emoji), ("123", "424"))
+            return ["a", "b", "bot", None]
+
+        register_reaction_reader("test-adapter", reader)
+        bot = SimpleNamespace(adapter=SimpleNamespace(get_name=lambda: "test-adapter"))
         self.assertEqual(await roast_refill.fetch_refill_reactors(bot, "123"), {"a", "b", "bot"})
-        first_call = bot.call_api.await_args_list[0]
-        self.assertEqual(first_call.args[0], "fetch_emoji_like")
-        self.assertEqual(first_call.kwargs["emojiId"], "424")
-        self.assertEqual(first_call.kwargs["emojiType"], 1)
 
-    async def test_fetch_reactors_rejects_napcat_failure_result(self):
-        bot = SimpleNamespace(call_api=AsyncMock(return_value={
-            "emojiLikesList": [],
-            "cookie": "",
-            "isLastPage": True,
-            "result": 1,
-            "errMsg": "消息不存在",
-        }))
+    async def test_missing_reaction_reader_is_unsupported(self):
+        bot = SimpleNamespace(adapter=SimpleNamespace(get_name=lambda: "without-reaction-reader"))
         with self.assertRaises(roast_refill.RoastRefillReactionError) as raised:
-            await roast_refill.fetch_refill_reactors(bot, "missing")
-        self.assertTrue(raised.exception.message_missing)
+            await roast_refill.fetch_refill_reactors(bot, "message-1")
+        self.assertTrue(raised.exception.capability_unsupported)
 
-    async def test_fetch_reactors_distinguishes_unsupported_and_transient_errors(self):
-        unsupported_bot = SimpleNamespace(
-            call_api=AsyncMock(side_effect=ActionFailed(
-                status="failed",
-                retcode=1404,
-                message="unknown action: fetch_emoji_like",
-            ))
+    async def test_group_member_filter_reads_uninfo_member_roles(self):
+        members = [
+            SimpleNamespace(user=SimpleNamespace(id="10001"), role=SimpleNamespace(name="owner")),
+            SimpleNamespace(user=SimpleNamespace(id="10002"), role=SimpleNamespace(name="member")),
+        ]
+        with patch.object(roast_refill, "get_members", new=AsyncMock(return_value=members)) as get_members:
+            self.assertEqual(
+                await roast_refill.fetch_refill_group_members(SimpleNamespace(), "100"),
+                {"10001": "owner", "10002": "member"},
+            )
+            get_members.assert_awaited_once_with(get_members.call_args.args[0], "100")
+
+    def test_refill_created_message_uses_unified_image_and_text_segments(self):
+        request = GroupRoastRefillRequest(
+            request_id="request", date_str=DATE_STR, group_id="100",
+            initiator_id="admin", initiator_name="manager", delivery_bot_id="bot", required_votes=2,
         )
-        with self.assertRaises(roast_refill.RoastRefillReactionError) as unsupported:
-            await roast_refill.fetch_refill_reactors(unsupported_bot, "message-1")
-        self.assertTrue(unsupported.exception.capability_unsupported)
+        with patch.object(roast_refill.random, "choice", side_effect=lambda choices: choices[0]):
+            message = roast_refill.build_refill_created_message(request, max_charges=4)
+        self.assertEqual([segment.__class__.__name__ for segment in message], ["Image", "Text"])
+        self.assertTrue(message[0].raw)
+        self.assertIn("4 / 4", message.extract_plain_text())
+        self.assertFalse(message.extract_plain_text().startswith("\n"))
 
-        transient_bot = SimpleNamespace(
-            call_api=AsyncMock(side_effect=TimeoutError("request timed out"))
-        )
-        with self.assertRaises(roast_refill.RoastRefillReactionError) as transient:
-            await roast_refill.fetch_refill_reactors(transient_bot, "message-1")
-        self.assertFalse(transient.exception.capability_unsupported)
-        self.assertFalse(transient.exception.message_missing)
-
-        ambiguous_bot = SimpleNamespace(
-            call_api=AsyncMock(side_effect=RuntimeError("upstream proxy reported unsupported encoding"))
-        )
-        with self.assertRaises(roast_refill.RoastRefillReactionError) as ambiguous:
-            await roast_refill.fetch_refill_reactors(ambiguous_bot, "message-1")
-        self.assertFalse(ambiguous.exception.capability_unsupported)
-        self.assertFalse(ambiguous.exception.message_missing)
-
-    async def test_group_member_filter_reads_current_member_roles(self):
-        bot = SimpleNamespace(call_api=AsyncMock(return_value=[
-            {"user_id": 10001, "role": "owner"},
-            {"user_id": "10002", "role": "member"},
-        ]))
-        self.assertEqual(
-            await roast_refill.fetch_refill_group_members(bot, "100"),
-            {"10001": "owner", "10002": "member"},
-        )
-
-    def test_notice_only_accepts_qq_continue_marker(self):
-        self.assertTrue(roast_refill.is_refill_notice(SimpleNamespace(
-            notice_type="group_msg_emoji_like",
-            likes=[{"emoji_id": "424", "count": 1}],
-        )))
-        self.assertFalse(roast_refill.is_refill_notice(SimpleNamespace(
-            notice_type="group_msg_emoji_like",
-            likes=[{"emoji_id": "123", "count": 99}],
-        )))
-        parsed = NoticeEvent.model_validate({
-            "time": 1,
-            "self_id": 10000,
-            "post_type": "notice",
-            "notice_type": "group_msg_emoji_like",
-            "group_id": 100,
-            "user_id": 10001,
-            "message_id": 123,
-            "likes": [{"emoji_id": "424", "count": 1}],
-            "is_add": True,
-        })
-        self.assertTrue(roast_refill.is_refill_notice(parsed))
-
-    def test_any_active_member_can_start_but_inactive_member_cannot(self):
-        eligible_user_ids = frozenset({"owner", "admin", "member"})
-        for user_id in eligible_user_ids:
-            self.assertTrue(refill_handler._can_start_refill(user_id, eligible_user_ids))
-        self.assertFalse(refill_handler._can_start_refill("inactive", eligible_user_ids))
+    def test_refill_created_and_success_messages_have_no_blank_lines(self):
+        for template in (*roast_refill.ROAST_REFILL_CREATED_TEXTS, *roast_refill.ROAST_REFILL_SUCCESS_TEXTS):
+            self.assertNotIn("\n\n", template)
 
     async def test_cross_date_lookup_matches_original_poll_message(self):
         current = GroupRoastRefillRequest(
@@ -653,75 +599,6 @@ class RoastRefillReactionTests(unittest.IsolatedAsyncioTestCase):
             refill_handler._preparation_matches_members(legacy, eligible_user_ids)
         )
 
-    async def test_notice_fetches_real_users_and_only_winner_sends_success(self):
-        request = GroupRoastRefillRequest(
-            request_id="request",
-            date_str=DATE_STR,
-            group_id="100",
-            initiator_id="admin",
-            initiator_name="管理员",
-            delivery_bot_id="bot",
-            message_id="message-1",
-            active_count_snapshot=3,
-            required_votes=2,
-        )
-        completed = GroupRoastRefillCompleteResult(
-            completed=True,
-            status="succeeded",
-            request=GroupRoastRefillRequest(**{**request.__dict__, "status": "succeeded"}),
-            valid_voter_ids=("a", "b"),
-            benefited_user_ids=("a", "b", "c"),
-            effective_votes=2,
-        )
-        async def call_api(api_name, **kwargs):
-            if api_name == "fetch_emoji_like":
-                return {
-                    "emojiLikesList": [
-                        {"tinyId": "bot"},
-                        {"tinyId": "a"},
-                        {"tinyId": "b"},
-                        {"tinyId": "left"},
-                    ],
-                    "cookie": "",
-                    "isLastPage": True,
-                }
-            if api_name == "get_group_member_list":
-                return [{"user_id": "bot"}, {"user_id": "a"}, {"user_id": "b"}]
-            raise AssertionError(api_name)
-
-        bot = SimpleNamespace(
-            self_id="bot",
-            call_api=AsyncMock(side_effect=call_api),
-            send_group_msg=AsyncMock(),
-        )
-        event = SimpleNamespace(
-            notice_type="group_msg_emoji_like",
-            group_id=100,
-            message_id="message-1",
-            likes=[{"emoji_id": "424", "count": 3}],
-        )
-        with (
-            patch.object(roast_refill, "store") as mocked_store,
-            patch.object(roast_refill, "resolve_roast_charge_max", return_value=4),
-        ):
-            mocked_store.get_group_roast_refill = AsyncMock(return_value=request)
-            mocked_store.get_group_active_user_ids = AsyncMock(
-                return_value={"bot", "a", "b", "left"}
-            )
-            mocked_store.complete_group_roast_refill = AsyncMock(side_effect=[completed, GroupRoastRefillCompleteResult(False, "succeeded")])
-            await asyncio.gather(
-                roast_refill.process_refill_notice(bot, event),
-                roast_refill.process_refill_notice(bot, event),
-            )
-
-        self.assertEqual(mocked_store.complete_group_roast_refill.await_count, 2)
-        bot.send_group_msg.assert_awaited_once()
-        complete_kwargs = mocked_store.complete_group_roast_refill.await_args_list[0].kwargs
-        self.assertEqual(set(complete_kwargs["voter_ids"]), {"a", "b"})
-        self.assertEqual(complete_kwargs["manager_voter_ids"], [])
-        self.assertEqual(complete_kwargs["excluded_user_ids"], ["bot", "left"])
-        self.assertEqual(complete_kwargs["max_charges"], 4)
-
     async def test_existing_command_reconciles_missed_notice_and_excludes_nonmembers(self):
         request = GroupRoastRefillRequest(
             request_id="request",
@@ -743,28 +620,15 @@ class RoastRefillReactionTests(unittest.IsolatedAsyncioTestCase):
             effective_votes=2,
         )
 
-        async def call_api(api_name, **kwargs):
-            if api_name == "fetch_emoji_like":
-                return {
-                    "emojiLikesList": [
-                        {"tinyId": "a"},
-                        {"tinyId": "b"},
-                        {"tinyId": "left"},
-                    ],
-                    "isLastPage": True,
-                }
-            if api_name == "get_group_member_list":
-                return [{"user_id": "bot"}, {"user_id": "a"}, {"user_id": "b"}, {"user_id": "c"}]
-            raise AssertionError(api_name)
-
-        bot = SimpleNamespace(
-            self_id="bot",
-            call_api=AsyncMock(side_effect=call_api),
-            send_group_msg=AsyncMock(),
-        )
+        bot = SimpleNamespace(self_id="bot", send=AsyncMock())
         with (
             patch.object(roast_refill, "store") as mocked_store,
             patch.object(roast_refill, "resolve_roast_charge_max", return_value=4),
+            patch.object(roast_refill, "send_to_target", new=AsyncMock()) as send,
+            patch.object(roast_refill, "get_reaction_users", new=AsyncMock(return_value={"a", "b", "left"})),
+            patch.object(roast_refill, "get_members", new=AsyncMock(return_value=[
+                SimpleNamespace(user=SimpleNamespace(id=uid), role=None) for uid in ("bot", "a", "b", "c")
+            ])),
         ):
             mocked_store.get_group_active_user_ids = AsyncMock(
                 return_value={"a", "b", "c", "left"}
@@ -777,7 +641,7 @@ class RoastRefillReactionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(complete_kwargs["voter_ids"], ["a", "b"])
         self.assertEqual(complete_kwargs["manager_voter_ids"], [])
         self.assertEqual(complete_kwargs["excluded_user_ids"], ["bot", "left"])
-        bot.send_group_msg.assert_awaited_once()
+        send.assert_awaited_once()
 
     async def test_transient_existing_poll_check_keeps_request_voting(self):
         request = GroupRoastRefillRequest(
@@ -871,14 +735,14 @@ class RoastRefillReactionTests(unittest.IsolatedAsyncioTestCase):
             delivery_bot_id="bot",
             message_id="message-1",
         )
-        bot = SimpleNamespace(send_group_msg=AsyncMock())
+        bot = SimpleNamespace(send=AsyncMock())
         error = roast_refill.RoastRefillReactionError("request timed out")
-        with patch.object(refill_handler, "store") as mocked_store:
+        with patch.object(refill_handler, "store") as mocked_store, patch.object(refill_handler, "send_to_target", new=AsyncMock()) as send:
             terminal = await refill_handler._handle_post_send_probe_error(bot, request, error)
 
         self.assertFalse(terminal)
         mocked_store.fail_group_roast_refill.assert_not_called()
-        bot.send_group_msg.assert_not_awaited()
+        bot.send.assert_not_awaited()
 
     async def test_explicitly_unsupported_post_send_probe_stops_request(self):
         request = GroupRoastRefillRequest(
@@ -890,12 +754,12 @@ class RoastRefillReactionTests(unittest.IsolatedAsyncioTestCase):
             delivery_bot_id="bot",
             message_id="message-1",
         )
-        bot = SimpleNamespace(send_group_msg=AsyncMock())
+        bot = SimpleNamespace(send=AsyncMock())
         error = roast_refill.RoastRefillReactionError(
             "unknown action: fetch_emoji_like",
             capability_unsupported=True,
         )
-        with patch.object(refill_handler, "store") as mocked_store:
+        with patch.object(refill_handler, "store") as mocked_store, patch.object(refill_handler, "send_to_target", new=AsyncMock()) as send:
             mocked_store.fail_group_roast_refill = AsyncMock(return_value=True)
             terminal = await refill_handler._handle_post_send_probe_error(bot, request, error)
 
@@ -905,9 +769,9 @@ class RoastRefillReactionTests(unittest.IsolatedAsyncioTestCase):
             "message-1",
             "reaction_unsupported",
         )
-        bot.send_group_msg.assert_awaited_once()
+        send.assert_awaited_once()
 
-    async def test_notice_below_raw_threshold_skips_group_member_fetch(self):
+    async def test_transient_existing_poll_check_keeps_request_voting(self):
         request = GroupRoastRefillRequest(
             request_id="request",
             date_str=DATE_STR,
@@ -916,130 +780,23 @@ class RoastRefillReactionTests(unittest.IsolatedAsyncioTestCase):
             initiator_name="管理员",
             delivery_bot_id="bot",
             message_id="message-1",
-            required_votes=3,
         )
-        bot = SimpleNamespace(
-            self_id="bot",
-            call_api=AsyncMock(return_value={
-                "emojiLikesList": [{"tinyId": "bot"}, {"tinyId": "a"}],
-                "cookie": "",
-                "isLastPage": True,
-            }),
-            send_group_msg=AsyncMock(),
-        )
-        event = SimpleNamespace(
-            notice_type="group_msg_emoji_like",
-            group_id=100,
-            message_id="message-1",
-            likes=[{"emoji_id": "424", "count": 2}],
-        )
-        with patch.object(roast_refill, "store") as mocked_store:
-            mocked_store.get_group_roast_refill = AsyncMock(return_value=request)
-            await roast_refill.process_refill_notice(bot, event)
-
-        bot.call_api.assert_awaited_once()
-        self.assertEqual(bot.call_api.await_args.args[0], "fetch_emoji_like")
-        mocked_store.complete_group_roast_refill.assert_not_called()
-
-    async def test_two_manager_reactors_are_checked_for_four_vote_threshold(self):
-        request = GroupRoastRefillRequest(
-            request_id="request",
-            date_str=DATE_STR,
-            group_id="100",
-            initiator_id="member",
-            initiator_name="普通小猪",
-            delivery_bot_id="bot",
-            message_id="message-1",
-            active_count_snapshot=10,
-            required_votes=4,
-        )
-
-        async def call_api(api_name, **kwargs):
-            if api_name == "fetch_emoji_like":
-                return {
-                    "emojiLikesList": [
-                        {"tinyId": "bot"},
-                        {"tinyId": "owner"},
-                        {"tinyId": "admin"},
-                    ],
-                    "cookie": "",
-                    "isLastPage": True,
-                }
-            if api_name == "get_group_member_list":
-                return [
-                    {"user_id": "bot", "role": "member"},
-                    {"user_id": "owner", "role": "owner"},
-                    {"user_id": "admin", "role": "admin"},
-                ]
-            raise AssertionError(api_name)
-
-        bot = SimpleNamespace(
-            self_id="bot",
-            call_api=AsyncMock(side_effect=call_api),
-            send_group_msg=AsyncMock(),
-        )
-        event = SimpleNamespace(
-            notice_type="group_msg_emoji_like",
-            group_id=100,
-            message_id="message-1",
-            likes=[{"emoji_id": "424", "count": 3}],
-        )
-        completed = GroupRoastRefillCompleteResult(
-            True,
-            "succeeded",
-            GroupRoastRefillRequest(**{**request.__dict__, "status": "succeeded"}),
-            valid_voter_ids=("admin", "owner"),
-            benefited_user_ids=("admin", "owner"),
-            effective_votes=4,
-        )
-        with patch.object(roast_refill, "store") as mocked_store:
-            mocked_store.get_group_roast_refill = AsyncMock(return_value=request)
-            mocked_store.get_group_active_user_ids = AsyncMock(
-                return_value={"bot", "owner", "admin"}
-            )
-            mocked_store.complete_group_roast_refill = AsyncMock(return_value=completed)
-            await roast_refill.process_refill_notice(bot, event)
-
-        complete_kwargs = mocked_store.complete_group_roast_refill.await_args.kwargs
-        self.assertEqual(complete_kwargs["voter_ids"], ["admin", "owner"])
-        self.assertEqual(complete_kwargs["manager_voter_ids"], ["admin", "owner"])
-        bot.send_group_msg.assert_awaited_once()
-
-    async def test_disabled_group_does_not_settle_refill_notice(self):
-        request = GroupRoastRefillRequest(
-            request_id="request",
-            date_str=DATE_STR,
-            group_id="100",
-            initiator_id="admin",
-            initiator_name="管理员",
-            delivery_bot_id="bot",
-            message_id="message-1",
-            required_votes=2,
-        )
-        bot = SimpleNamespace(
-            self_id="bot",
-            call_api=AsyncMock(),
-            send_group_msg=AsyncMock(),
-        )
-        event = SimpleNamespace(
-            notice_type="group_msg_emoji_like",
-            group_id=100,
-            message_id="message-1",
-            likes=[{"emoji_id": "424", "count": 2}],
-        )
+        bot = SimpleNamespace(self_id="bot")
         with (
-            patch.object(roast_refill, "store") as mocked_store,
-            patch.object(roast_refill, "is_group_rollpig_enabled", return_value=False),
+            patch.object(
+                refill_handler,
+                "reconcile_refill_request",
+                new_callable=AsyncMock,
+                side_effect=roast_refill.RoastRefillReactionError("群成员名单读取失败"),
+            ),
+            patch.object(refill_handler, "store") as mocked_store,
         ):
-            mocked_store.get_group_roast_refill = AsyncMock(return_value=request)
-            await roast_refill.process_refill_notice(bot, event)
+            text = await refill_handler._describe_existing_refill(bot, request)
 
-        bot.call_api.assert_not_awaited()
-        bot.send_group_msg.assert_not_awaited()
-        mocked_store.complete_group_roast_refill.assert_not_called()
+        self.assertIn("申请仍然有效", text)
         mocked_store.fail_group_roast_refill.assert_not_called()
 
-    async def test_notice_stops_poll_when_reaction_api_is_unsupported(self):
+    async def test_unsupported_existing_poll_check_stops_request(self):
         request = GroupRoastRefillRequest(
             request_id="request",
             date_str=DATE_STR,
@@ -1048,61 +805,99 @@ class RoastRefillReactionTests(unittest.IsolatedAsyncioTestCase):
             initiator_name="管理员",
             delivery_bot_id="bot",
             message_id="message-1",
-            required_votes=2,
         )
-        bot = SimpleNamespace(self_id="bot", send_group_msg=AsyncMock())
-        event = SimpleNamespace(
-            notice_type="group_msg_emoji_like",
-            group_id=100,
-            message_id="message-1",
-            likes=[{"emoji_id": "424", "count": 2}],
-        )
+        bot = SimpleNamespace(self_id="bot")
         error = roast_refill.RoastRefillReactionError(
             "unknown action: fetch_emoji_like",
             capability_unsupported=True,
         )
         with (
-            patch.object(roast_refill, "store") as mocked_store,
             patch.object(
-                roast_refill,
+                refill_handler,
                 "reconcile_refill_request",
                 new_callable=AsyncMock,
                 side_effect=error,
             ),
+            patch.object(refill_handler, "store") as mocked_store,
         ):
-            mocked_store.get_group_roast_refill = AsyncMock(return_value=request)
             mocked_store.fail_group_roast_refill = AsyncMock(return_value=True)
-            await roast_refill.process_refill_notice(bot, event)
+            text = await refill_handler._describe_existing_refill(bot, request)
 
+        self.assertTrue(text)
         mocked_store.fail_group_roast_refill.assert_awaited_once_with(
             "request",
             "message-1",
             "reaction_unsupported",
         )
-        bot.send_group_msg.assert_not_awaited()
 
-    async def test_notice_ignores_request_owned_by_another_bot(self):
+    async def test_post_bind_reconcile_settles_votes_missed_during_binding(self):
         request = GroupRoastRefillRequest(
             request_id="request",
             date_str=DATE_STR,
             group_id="100",
             initiator_id="admin",
             initiator_name="管理员",
-            delivery_bot_id="other-bot",
+            delivery_bot_id="bot",
             message_id="message-1",
         )
-        bot = SimpleNamespace(self_id="bot", call_api=AsyncMock(), send_group_msg=AsyncMock())
-        event = SimpleNamespace(
-            notice_type="group_msg_emoji_like",
-            group_id=100,
+        completed = GroupRoastRefillCompleteResult(True, "succeeded", request)
+        bot = SimpleNamespace()
+        with patch.object(
+            refill_handler,
+            "reconcile_refill_request",
+            new_callable=AsyncMock,
+            return_value=completed,
+        ) as reconcile:
+            terminal = await refill_handler._reconcile_after_bind(bot, request)
+
+        self.assertTrue(terminal)
+        reconcile.assert_awaited_once_with(bot, request)
+
+    async def test_transient_post_send_probe_keeps_bound_request_voting(self):
+        request = GroupRoastRefillRequest(
+            request_id="request",
+            date_str=DATE_STR,
+            group_id="100",
+            initiator_id="admin",
+            initiator_name="管理员",
+            delivery_bot_id="bot",
             message_id="message-1",
-            likes=[{"emoji_id": "424", "count": 3}],
         )
-        with patch.object(roast_refill, "store") as mocked_store:
-            mocked_store.get_group_roast_refill = AsyncMock(return_value=request)
-            await roast_refill.process_refill_notice(bot, event)
-        bot.call_api.assert_not_awaited()
-        mocked_store.complete_group_roast_refill.assert_not_called()
+        bot = SimpleNamespace(send=AsyncMock())
+        error = roast_refill.RoastRefillReactionError("request timed out")
+        with patch.object(refill_handler, "store") as mocked_store:
+            terminal = await refill_handler._handle_post_send_probe_error(bot, request, error)
+
+        self.assertFalse(terminal)
+        mocked_store.fail_group_roast_refill.assert_not_called()
+        bot.send.assert_not_awaited()
+
+    async def test_explicitly_unsupported_post_send_probe_stops_request(self):
+        request = GroupRoastRefillRequest(
+            request_id="request",
+            date_str=DATE_STR,
+            group_id="100",
+            initiator_id="admin",
+            initiator_name="管理员",
+            delivery_bot_id="bot",
+            message_id="message-1",
+        )
+        bot = SimpleNamespace(send=AsyncMock())
+        error = roast_refill.RoastRefillReactionError(
+            "unknown action: fetch_emoji_like",
+            capability_unsupported=True,
+        )
+        with patch.object(refill_handler, "store") as mocked_store, patch.object(refill_handler, "send_to_target", new=AsyncMock()) as send:
+            mocked_store.fail_group_roast_refill = AsyncMock(return_value=True)
+            terminal = await refill_handler._handle_post_send_probe_error(bot, request, error)
+
+        self.assertTrue(terminal)
+        mocked_store.fail_group_roast_refill.assert_awaited_once_with(
+            "request",
+            "message-1",
+            "reaction_unsupported",
+        )
+        send.assert_awaited_once()
 
     async def test_old_cloud_missing_refill_endpoint_has_scoped_compatibility_error(self):
         request = httpx.Request("POST", "https://example.invalid/v1/group-roast-refills/prepare")

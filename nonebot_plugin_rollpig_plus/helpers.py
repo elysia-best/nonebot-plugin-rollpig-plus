@@ -34,6 +34,14 @@ def command_has_no_argument(command_arg: str = AlconnaArg("arg")) -> bool:
     return not command_arg.strip()
 
 
+def _segment_type(segment: Any) -> str:
+    return str(getattr(segment, "type", segment.__class__.__name__.lower()))
+
+
+def _segment_value(segment: Any, key: str, default: Any = None) -> Any:
+    return getattr(segment, key, default)
+
+
 def roast_command_has_valid_boundary(
     command_arg: str = AlconnaArg("arg"),
 ) -> bool:
@@ -52,9 +60,9 @@ def leading_at_roast_has_valid_command(event: EventContext) -> bool:
         return False
 
     segments = list(event.get_message())
-    while segments and segments[0].type == "text" and not str(segments[0].data.get("text", "")).strip():
+    while segments and _segment_type(segments[0]) == "text" and not str(_segment_value(segments[0], "text", "")).strip():
         segments.pop(0)
-    if not segments or segments[0].type != "at":
+    if not segments or _segment_type(segments[0]) != "at":
         return False
 
     # At 是文本边界，不能把“烤 @另一人 群友”拼成合法命令；多个完整 At
@@ -62,9 +70,9 @@ def leading_at_roast_has_valid_command(event: EventContext) -> bool:
     text_chunks: list[str] = []
     current_text = ""
     for segment in segments:
-        if segment.type == "text":
-            current_text += str(segment.data.get("text", ""))
-        elif segment.type == "at":
+        if _segment_type(segment) == "text":
+            current_text += str(_segment_value(segment, "text", ""))
+        elif _segment_type(segment) == "at":
             if current_text.strip():
                 text_chunks.append(current_text.strip())
             current_text = ""
@@ -133,18 +141,20 @@ def _has_explicit_bot_target(event: EventContext) -> bool:
     original = list(getattr(event, "original_message", None) or event.message)
     if event.reply:
         for index, segment in enumerate(original):
-            if segment.type != "reply" or str(segment.data.get("id")) != str(event.reply.id):
+            reply_id = getattr(event.reply, "id", None) or getattr(event.reply, "message_id", None)
+            if _segment_type(segment) != "reply" or str(_segment_value(segment, "id")) != str(reply_id or ""):
                 continue
             original.pop(index)
-            # 与 OneBot 适配器一致，仅清除紧邻回复段、指向原作者的自动 @。
+            # 仅清除紧邻回复段、指向原作者的自动提及段。
             # 在副本上操作，不能破坏其他插件看到的原始消息。
-            if index < len(original) and original[index].type == "at" and (
-                str(original[index].data.get("qq")) == str(event.reply.sender.user_id)
+            reply_sender = getattr(getattr(event.reply, "sender", None), "user_id", "")
+            if index < len(original) and _segment_type(original[index]) == "at" and (
+                reply_sender and str(_segment_value(original[index], "target", "")) == str(reply_sender)
             ):
                 original.pop(index)
             break
     return any(
-        segment.type == "at" and str(segment.data.get("target")) == str(event.self_id)
+        _segment_type(segment) == "at" and str(_segment_value(segment, "target", "")) == str(event.self_id)
         for segment in original
     )
 
@@ -154,10 +164,10 @@ def _explicit_roast_target_id(event: EventContext) -> str | None:
 
     target_ids: set[str] = set()
     for segment in event.message:
-        if segment.type != "at":
+        if _segment_type(segment) != "at":
             continue
-        user_id = str(segment.data.get("target") or "")
-        if segment.data.get("flag") != "user" or not user_id:
+        user_id = str(_segment_value(segment, "target", "") or "")
+        if _segment_value(segment, "flag", "user") != "user" or not user_id:
             raise RoastTargetInputError("请 @ 一位具体群友，不能烤全体成员。")
         target_ids.add(user_id)
     if len(target_ids) > 1:
@@ -179,8 +189,9 @@ async def resolve_roast_target(bot: Bot, event: EventContext) -> RoastTarget:
     if target_id:
         target_name = "对方"
     elif event.reply:
-        target_id = str(event.reply.sender.user_id)
-        target_name = event.reply.sender.card or event.reply.sender.nickname
+        reply_sender = getattr(event.reply, "sender", None)
+        target_id = str(getattr(reply_sender, "user_id", "") or "")
+        target_name = (getattr(reply_sender, "card", "") or getattr(reply_sender, "nickname", "") or "群友")
 
     # @Bot 时框架可能已经把 at 消费成 to_me，这里补一个 Bot 自身目标。
     if not target_id and event.to_me:
@@ -234,7 +245,7 @@ async def get_group_roll_candidates(bot: Bot, group_id: int, exclude_ids: set[st
 
 
 def _find_event(args: tuple, kwargs: dict) -> Event | None:
-    """从 matcher handler 的位置参数和关键字参数中寻找 OneBot 事件对象。"""
+    """Find the unified event context passed to a matcher handler."""
 
     event = kwargs.get("event")
     if isinstance(event, EventContext):

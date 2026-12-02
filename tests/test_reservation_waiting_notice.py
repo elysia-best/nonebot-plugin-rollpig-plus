@@ -9,6 +9,7 @@ from nonebot_plugin_rollpig_plus.store.cloud import CloudStore, CloudStoreError
 from nonebot_plugin_rollpig_plus.store.models import (
     RoastReservation, RoastReservationClaimResult, RoastReservationParticipant,
 )
+from nonebot_plugin_rollpig_plus import reservation_flow
 
 
 class WaitingNoticeDeliveryTests(unittest.IsolatedAsyncioTestCase):
@@ -22,7 +23,8 @@ class WaitingNoticeDeliveryTests(unittest.IsolatedAsyncioTestCase):
             delivery_bot_id="bot", claim_token="notice-token", protection_required=2, protection_source="manual",
             participants=(RoastReservationParticipant(user_id="3", display_name="主厨", pig_id="pig"),),
         )
-        self.bot = SimpleNamespace(send_group_msg=AsyncMock(return_value={"message_id": 123}))
+        self.bot = SimpleNamespace(self_id="bot")
+        self.send = AsyncMock(return_value=SimpleNamespace(msg_ids=["123"]))
         self.store = SimpleNamespace(
             claim_roast_reservations=AsyncMock(return_value=RoastReservationClaimResult(
                 waiting_notices=(self.item,), has_owned=True,
@@ -34,6 +36,7 @@ class WaitingNoticeDeliveryTests(unittest.IsolatedAsyncioTestCase):
     async def deliver(self, enabled=True):
         """调用真实投递入口，只替换存储和外部 QQ 发送。"""
         with (patch.object(self.flow, "store", self.store),
+              patch.object(self.flow, "send_to_target", new=self.send),
               patch.object(self.flow, "get_bots", return_value={"bot": self.bot}),
               patch.object(self.flow, "is_group_rollpig_enabled", return_value=enabled),
               patch.object(self.flow.asyncio, "sleep", new_callable=AsyncMock)):
@@ -42,8 +45,8 @@ class WaitingNoticeDeliveryTests(unittest.IsolatedAsyncioTestCase):
     async def test_notice_sends_existing_copy_binds_reply_and_never_opens_round(self):
         result = await self.deliver()
         self.assertEqual((result.completed, result.has_owned), (0, True))
-        self.bot.send_group_msg.assert_awaited_once()
-        message = str(self.bot.send_group_msg.await_args.kwargs["message"])
+        self.send.assert_awaited_once()
+        message = str(self.send.await_args.args[1])
         self.assertIn("【目标】", message)
         self.assertIn("Lv.1", message)
         self.assertIn("1/2", message)
@@ -55,22 +58,22 @@ class WaitingNoticeDeliveryTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_disabled_group_releases_notice_without_sending(self):
         await self.deliver(enabled=False)
-        self.bot.send_group_msg.assert_not_awaited()
+        self.send.assert_not_awaited()
         self.store.transition_roast_waiting_notice.assert_awaited_once_with(self.item, "release")
 
     async def test_stale_or_cancelled_notice_does_not_send(self):
         self.store.transition_roast_waiting_notice.return_value = False
         await self.deliver()
-        self.bot.send_group_msg.assert_not_awaited()
+        self.send.assert_not_awaited()
 
     async def test_ack_response_loss_only_retries_ack(self):
         self.store.transition_roast_waiting_notice.side_effect = [True, CloudStoreError("response lost"), True]
         await self.deliver()
-        self.bot.send_group_msg.assert_awaited_once()
+        self.send.assert_awaited_once()
         self.assertEqual([call.args[1] for call in self.store.transition_roast_waiting_notice.await_args_list], ["sending", "sent", "sent"])
 
     async def test_external_send_error_keeps_notice_sending(self):
-        self.bot.send_group_msg.side_effect = RuntimeError("unknown send result")
+        self.send.side_effect = RuntimeError("unknown send result")
         await self.deliver()
         self.store.transition_roast_waiting_notice.assert_awaited_once_with(self.item, "sending")
         self.store.bind_roast_reservation_message.assert_not_awaited()
@@ -79,7 +82,7 @@ class WaitingNoticeDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.store.transition_roast_waiting_notice.side_effect = CloudStoreError("offline")
         result = await self.deliver()
         self.assertEqual((result.completed, result.has_owned), (0, True))
-        self.bot.send_group_msg.assert_not_awaited()
+        self.send.assert_not_awaited()
 
 
 class WaitingNoticeCloudAdapterTests(unittest.IsolatedAsyncioTestCase):

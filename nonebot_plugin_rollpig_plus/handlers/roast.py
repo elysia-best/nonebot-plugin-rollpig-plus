@@ -3,6 +3,8 @@ import random
 from ..platform import Bot, Event, EventContext, MessageSegment, RollpigEvent, on_command
 from nonebot.log import logger
 from nonebot.matcher import Matcher
+from nonebot import on_message
+from nonebot.rule import Rule
 
 from ..roast_flow import (
     RoastFoodMissingError,
@@ -79,8 +81,8 @@ def _is_reservation_reply(event: RollpigEvent) -> bool:
     return bool(
         event.reply
         and event.get_plaintext().strip() in {"加入", "加入预约", "加入烤猪"}
-        and all(segment.type in {"text", "reply"} or (
-            segment.type == "at" and str(segment.data.get("target")) == str(event.self_id)
+        and all(getattr(segment, "type", "") in {"text", "reply"} or (
+            getattr(segment, "type", "") == "at" and str(getattr(segment, "target", "")) == str(event.self_id)
         ) for segment in event.get_message())
     )
 
@@ -283,7 +285,14 @@ cmd_roast_member = on_command(
     block=True,
 )
 
-cmd_roast_member_leading_at = None
+async def _leading_at_event_rule(event: RollpigEvent) -> bool:
+    return leading_at_roast_has_valid_command(event)
+
+
+cmd_roast_member_leading_at = on_message(
+    rule=Rule(_leading_at_event_rule),
+    block=True,
+)
 
 
 # ================================ 指定目标烧烤共用流程 ================================ #
@@ -343,7 +352,7 @@ async def _handle_member_roast(matcher: Matcher, bot: Bot, event: RollpigEvent):
         return
 
     if not target.is_group_member:
-        # 被 @ 的 QQ 号可能从未在群内，回复对象也可能已经退群。未确认当前成员
+        # Adapter-neutral behavior; names are resolved through Alconna and Uninfo.
         # 身份前不能把对方登记为本群日活，更不能让其影响补货门槛。
         await matcher.finish(
             MessageSegment.reply(event.message_id) + "暂时无法确认对方仍在本群，请核对成员后再试。"
@@ -523,6 +532,13 @@ async def _handle_member_roast(matcher: Matcher, bot: Bot, event: RollpigEvent):
 async def _roast_member_command(matcher: Matcher, bot: Bot, event: RollpigEvent):
     """保留原有命令、加急别名及后门参数，只替换共享执行入口。"""
 
+    await _handle_member_roast(matcher, bot, event)
+
+
+@cmd_roast_member_leading_at.handle()
+@guard_group_enabled(cmd_roast_member_leading_at)
+@guard_store_errors(cmd_roast_member_leading_at)
+async def _roast_member_leading_at_command(matcher: Matcher, bot: Bot, event: RollpigEvent):
     await _handle_member_roast(matcher, bot, event)
 
 

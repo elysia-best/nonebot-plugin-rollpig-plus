@@ -766,7 +766,7 @@ class RollPigResourceManager:
             )
 
     def _private_source_label(self, source: _PrivateResourceSource) -> str:
-        """把内部 overlay 名转成面向 QQ 消息的短标签，避免把缓存名直接暴露给用户。"""
+        # Adapter-neutral behavior; names are resolved through Alconna and Uninfo.
 
         if source.name == OFFICIAL_GIF_RESOURCE_NAME:
             return "GIF 动态包"

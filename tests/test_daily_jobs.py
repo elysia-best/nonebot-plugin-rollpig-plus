@@ -11,8 +11,6 @@ from unittest.mock import AsyncMock, patch
 
 import httpx
 import nonebot
-from nonebot.adapters.onebot.v11 import GroupMessageEvent, Message, PrivateMessageEvent
-from nonebot.adapters.onebot.v11.exception import ActionFailed
 from nonebot.plugin import get_plugin
 
 try:
@@ -29,6 +27,7 @@ from nonebot_plugin_rollpig_plus.daily_report import build_daily_report
 from nonebot_plugin_rollpig_plus.data_manager import PigDataManager
 from nonebot_plugin_rollpig_plus.data_manager import LocalStoreUnavailableError
 from nonebot_plugin_rollpig_plus.handlers import control as control_handler
+from nonebot_plugin_rollpig_plus.platform import EventContext, UniMessage
 from nonebot_plugin_rollpig_plus.store import local_json as local_json_module
 from nonebot_plugin_rollpig_plus.store.base import RollpigStore
 from nonebot_plugin_rollpig_plus.store.cloud import (
@@ -46,69 +45,66 @@ from nonebot_plugin_rollpig_plus.store.models import (
 )
 
 
+async def _generic_send_bridge(target, message, *, bot=None):
+    return await bot.send_group_msg(group_id=target.id, message=message)
+
+
+jobs.send_to_target = _generic_send_bridge
+
+
 class DailyReportBotRoutingTests(unittest.IsolatedAsyncioTestCase):
     async def test_groups_are_routed_to_the_bot_that_can_actually_see_them(self) -> None:
         bot_a = SimpleNamespace(
             self_id="1000",
-            get_group_list=AsyncMock(return_value=[{"group_id": 100}]),
-            get_group_info=AsyncMock(),
         )
         bot_b = SimpleNamespace(
             self_id="2000",
-            get_group_list=AsyncMock(return_value={"data": [{"group_id": "200"}]}),
-            get_group_info=AsyncMock(),
         )
 
-        with patch.object(jobs, "get_bots", return_value={"bot-b": bot_b, "bot-a": bot_a}):
+        with (
+            patch.object(jobs, "get_bots", return_value={"bot-b": bot_b, "bot-a": bot_a}),
+            patch.object(jobs, "get_group_scenes", new=AsyncMock(side_effect=[
+                [SimpleNamespace(id="100")], [SimpleNamespace(id="200")],
+            ])),
+        ):
             resolved = await jobs.resolve_daily_report_bots(["100", "200"])
 
         self.assertIs(resolved["100"], bot_a)
         self.assertIs(resolved["200"], bot_b)
-        bot_a.get_group_info.assert_not_awaited()
-        bot_b.get_group_info.assert_not_awaited()
+
+    async def test_uninfo_missing_scenes_skips_unroutable_groups(self) -> None:
+        bot = SimpleNamespace(self_id="1000")
+        with (
+            patch.object(jobs, "get_bots", return_value={"bot": bot}),
+            patch.object(jobs, "get_group_scenes", new=AsyncMock(return_value=[])),
+        ):
+            self.assertEqual(await jobs.resolve_daily_report_bots(["100"]), {})
 
     async def test_member_fallback_never_assigns_an_unconfirmed_bot(self) -> None:
-        bot_a = SimpleNamespace(
-            self_id="1000",
-            get_group_list=AsyncMock(side_effect=RuntimeError("temporary failure")),
-            get_group_member_info=AsyncMock(side_effect=RuntimeError("not in group")),
-        )
-        bot_b = SimpleNamespace(
-            self_id="2000",
-            get_group_list=AsyncMock(return_value={"data": None}),
-            get_group_member_info=AsyncMock(side_effect=[
-                {"data": {"group_id": 300, "user_id": 2000}}, RuntimeError("not in group"),
-            ]),
-        )
-
-        with patch.object(jobs, "get_bots", return_value={"bot-a": bot_a, "bot-b": bot_b}):
+        bot_a = SimpleNamespace(self_id="1000")
+        bot_b = SimpleNamespace(self_id="2000")
+        with (
+            patch.object(jobs, "get_bots", return_value={"bot-a": bot_a, "bot-b": bot_b}),
+            patch.object(jobs, "get_group_scenes", new=AsyncMock(side_effect=[[], []])),
+        ):
             resolved = await jobs.resolve_daily_report_bots(["300", "400"])
+        self.assertEqual(resolved, {})
 
-        self.assertEqual(set(resolved), {"300"})
-        self.assertIs(resolved["300"], bot_b)
-        self.assertNotIn("400", resolved)
-        bot_b.get_group_member_info.assert_any_await(group_id=300, user_id=2000, no_cache=True)
-
-    async def test_authoritative_absence_does_not_use_cached_group_info(self) -> None:
-        bot = SimpleNamespace(
-            self_id="1000", get_group_list=AsyncMock(return_value=[]),
-            get_group_info=AsyncMock(return_value={"group_id": 300}),
-            get_group_member_info=AsyncMock(return_value={"group_id": 300, "user_id": 1000}),
-        )
-        with patch.object(jobs, "get_bots", return_value={"1000": bot}):
+    async def test_authoritative_uninfo_absence_skips_cached_targets(self) -> None:
+        bot = SimpleNamespace(self_id="1000")
+        with (
+            patch.object(jobs, "get_bots", return_value={"1000": bot}),
+            patch.object(jobs, "get_group_scenes", new=AsyncMock(return_value=[])),
+        ):
             self.assertEqual(await jobs.resolve_daily_report_bots(["300"]), {})
-        bot.get_group_info.assert_not_awaited()
-        bot.get_group_member_info.assert_not_awaited()
 
-    async def test_fallback_rejects_malformed_or_mismatched_member_identity(self) -> None:
-        for response in (None, {}, {"group_id": 400, "user_id": 1000}, {"group_id": 300, "user_id": 2000}):
-            with self.subTest(response=response):
-                bot = SimpleNamespace(
-                    self_id="1000", get_group_list=AsyncMock(return_value=[{}]),
-                    get_group_member_info=AsyncMock(return_value=response),
-                )
-                with patch.object(jobs, "get_bots", return_value={"1000": bot}):
-                    self.assertEqual(await jobs.resolve_daily_report_bots(["300"]), {})
+    async def test_uninfo_scene_identity_is_used_for_routing(self) -> None:
+        bot = SimpleNamespace(self_id="1000")
+        with (
+            patch.object(jobs, "get_bots", return_value={"1000": bot}),
+            patch.object(jobs, "get_group_scenes", new=AsyncMock(return_value=[SimpleNamespace(id="300")])),
+        ):
+            self.assertIs((await jobs.resolve_daily_report_bots(["300"]))["300"], bot)
 
 
 class DailyReportQueryTests(unittest.IsolatedAsyncioTestCase):
@@ -236,18 +232,12 @@ class DailyReportQueryTests(unittest.IsolatedAsyncioTestCase):
 
 class DailyReportQueryHandlerTests(unittest.IsolatedAsyncioTestCase):
     def _event(self, *, private: bool = False):
-        message = Message("猪圈日报")
-        payload = {
-            "time": 0, "self_id": 1000, "post_type": "message", "sub_type": "normal",
-            "user_id": 123, "message_id": 1, "message": message,
-            "original_message": message, "raw_message": "猪圈日报", "font": 0,
-            "sender": {"user_id": 123, "nickname": "甲"},
-        }
-        if private:
-            payload["message_type"] = "private"
-            return PrivateMessageEvent.model_validate(payload)
-        payload.update(message_type="group", group_id=100)
-        return GroupMessageEvent.model_validate(payload)
+        return EventContext(
+            bot=None, raw_event=None, session=None,
+            message=UniMessage.text("daily report"), message_id="1",
+            user_id="123", self_id="1000", group_id="" if private else "100",
+            sender=SimpleNamespace(user_id="123", card="", nickname="user", role="member"),
+        )
 
     async def _call(self, event, report_date, card):
         with (
@@ -948,7 +938,6 @@ class DailyReportDeliveryTests(unittest.IsolatedAsyncioTestCase):
     async def test_scheduled_job_sends_rendered_image_instead_of_legacy_text(self) -> None:
         bot = SimpleNamespace(
             self_id="bot-a",
-            send_group_msg=AsyncMock(return_value={"message_id": 123}),
         )
         report = SimpleNamespace(has_activity=True)
         rendered = SimpleNamespace(data=b"valid-image-bytes")
@@ -967,6 +956,7 @@ class DailyReportDeliveryTests(unittest.IsolatedAsyncioTestCase):
 
         with (
             patch.object(jobs, "store", mocked_store),
+            patch.object(jobs, "send_to_target", new=AsyncMock(return_value=SimpleNamespace(msg_ids=["123"]))) as send,
             patch.object(jobs, "rollpig_date_str", return_value="2026-08-26"),
             patch.object(jobs.random, "randint", return_value=0),
             patch.object(jobs.asyncio, "sleep", new=AsyncMock()),
@@ -991,8 +981,9 @@ class DailyReportDeliveryTests(unittest.IsolatedAsyncioTestCase):
         ):
             await jobs.daily_report_job()
 
-        message = bot.send_group_msg.await_args.kwargs["message"]
-        self.assertEqual(message.type, "image")
+        message = send.await_args.args[1]
+        self.assertEqual(len(message), 1)
+        self.assertEqual(message[0].__class__.__name__, "Image")
         self.assertNotIn("今日猪圈日报", str(message))
         self.assertEqual(
             [call.args[1] for call in mocked_store.transition_daily_report_delivery.await_args_list],
@@ -1000,7 +991,7 @@ class DailyReportDeliveryTests(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_failure_before_sending_releases_claim(self) -> None:
-        bot = SimpleNamespace(self_id="bot-a", send_group_msg=AsyncMock())
+        bot = SimpleNamespace(self_id="bot-a")
         claim = DailyReportDeliveryClaim(
             "2026-08-26",
             "100",
@@ -1016,6 +1007,7 @@ class DailyReportDeliveryTests(unittest.IsolatedAsyncioTestCase):
 
         with (
             patch.object(jobs, "store", mocked_store),
+            patch.object(jobs, "send_to_target", new=AsyncMock()) as send,
             patch.object(jobs, "rollpig_date_str", return_value="2026-08-26"),
             patch.object(jobs.random, "randint", return_value=0),
             patch.object(jobs.asyncio, "sleep", new=AsyncMock()),
@@ -1027,14 +1019,13 @@ class DailyReportDeliveryTests(unittest.IsolatedAsyncioTestCase):
         ):
             await jobs.daily_report_job()
 
-        bot.send_group_msg.assert_not_awaited()
+        send.assert_not_awaited()
         mocked_store.transition_daily_report_delivery.assert_awaited_once()
         self.assertEqual(mocked_store.transition_daily_report_delivery.await_args.args[1], "release")
 
     async def test_send_failure_freezes_claim_as_uncertain(self) -> None:
         bot = SimpleNamespace(
             self_id="bot-a",
-            send_group_msg=AsyncMock(side_effect=RuntimeError("send result unknown")),
         )
         claim = DailyReportDeliveryClaim(
             "2026-08-26",
@@ -1051,6 +1042,7 @@ class DailyReportDeliveryTests(unittest.IsolatedAsyncioTestCase):
 
         with (
             patch.object(jobs, "store", mocked_store),
+            patch.object(jobs, "send_to_target", new=AsyncMock(side_effect=RuntimeError("send result unknown"))),
             patch.object(jobs, "rollpig_date_str", return_value="2026-08-26"),
             patch.object(jobs.random, "randint", return_value=0),
             patch.object(jobs.asyncio, "sleep", new=AsyncMock()),
@@ -1075,11 +1067,7 @@ class DailyReportDeliveryTests(unittest.IsolatedAsyncioTestCase):
         bot = SimpleNamespace(
             self_id="bot-a",
             send_group_msg=AsyncMock(
-                side_effect=ActionFailed(
-                    status="failed",
-                    retcode=1200,
-                    message="rich media transfer failed " + "x" * 1000,
-                )
+                side_effect=RuntimeError("rich media transfer failed " + "x" * 1000)
             ),
         )
         claim = DailyReportDeliveryClaim(
@@ -1105,6 +1093,7 @@ class DailyReportDeliveryTests(unittest.IsolatedAsyncioTestCase):
 
         with (
             patch.object(jobs, "store", mocked_store),
+            patch.object(jobs, "send_to_target", new=AsyncMock(side_effect=RuntimeError("rich media transfer failed" + "x" * 1000))),
             patch.object(jobs, "is_group_rollpig_enabled", return_value=True),
             patch.object(jobs, "is_daily_report_enabled", return_value=True),
             patch.object(jobs, "_daily_report_deadline_reached", return_value=False),
@@ -1129,18 +1118,14 @@ class DailyReportDeliveryTests(unittest.IsolatedAsyncioTestCase):
         transitions = mocked_store.transition_daily_report_delivery.await_args_list
         self.assertEqual([call.args[1] for call in transitions], ["sending", "retry"])
         self.assertEqual(result, (True, False, retry_at, "retry"))
-        self.assertTrue(transitions[1].kwargs["error"].startswith("ActionFailed:"))
+        self.assertTrue(transitions[1].kwargs["error"].startswith("RuntimeError:"))
         self.assertEqual(len(transitions[1].kwargs["error"]), 512)
 
     async def test_rich_media_retry_transition_failure_schedules_recheck(self) -> None:
         bot = SimpleNamespace(
             self_id="bot-a",
             send_group_msg=AsyncMock(
-                side_effect=ActionFailed(
-                    status="failed",
-                    retcode=1200,
-                    message="rich media transfer failed",
-                )
+                side_effect=RuntimeError("rich media transfer failed")
             ),
         )
         claim = DailyReportDeliveryClaim(
@@ -1162,6 +1147,7 @@ class DailyReportDeliveryTests(unittest.IsolatedAsyncioTestCase):
 
         with (
             patch.object(jobs, "store", mocked_store),
+            patch.object(jobs, "send_to_target", new=AsyncMock(side_effect=RuntimeError("rich media transfer failed"))),
             patch.object(jobs, "is_group_rollpig_enabled", return_value=True),
             patch.object(jobs, "is_daily_report_enabled", return_value=True),
             patch.object(jobs, "_daily_report_deadline_reached", return_value=False),

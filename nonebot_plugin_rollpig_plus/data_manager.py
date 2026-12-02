@@ -413,7 +413,7 @@ class PigDataManager:
             migrated = True
 
         # ================================ 预约投递状态迁移 ================================ #
-        # 旧版本可能在 QQ 消息成功后、completed 落盘前遗留 processing + outcome。
+        # Adapter-neutral behavior; names are resolved through Alconna and Uninfo.
         # 这类记录是否已经发送无法可靠判断，必须按“可能已发送”处理，禁止超时重领。
         for reservation in data.get("roast_reservations", {}).values():
             if (
@@ -426,7 +426,7 @@ class PigDataManager:
 
         # ================================ Local 日报投递恢复 ================================ #
         # claimed 说明尚未提交发送意图，重启后可以安全重领；sending 可能已经发出
-        # QQ 消息，只能冻结为 uncertain，避免进程重启后重复发送同一份日报。
+        # Adapter-neutral behavior; names are resolved through Alconna and Uninfo.
         daily_report_deliveries = data.get("daily_report_deliveries", {})
         normalized_deliveries: dict[str, dict[str, dict]] = {}
         valid_delivery_statuses = {
@@ -1569,7 +1569,7 @@ class PigDataManager:
                     and (raw.get("status") == "ready" or stale_presend)
                 ):
                     # 固定快照仍需先渲染成最终消息，因此重领只能进入 prepared；真正
-                    # 调用 OneBot 发送前由独立事务推进到 sending。
+                    # Adapter-neutral behavior; names are resolved through Alconna and Uninfo.
                     raw["status"] = (
                         "prepared" if isinstance(raw.get("outcome_snapshot"), dict) else "processing"
                     )
@@ -1815,7 +1815,7 @@ class PigDataManager:
 
             active_user_set = self._group_active_users_locked(target_date, str(group_id))
             if eligible_user_ids is not None:
-                # 群成员名单来自 OneBot 的实时查询；本地日活只能在这个边界内参与
+                # Adapter-neutral behavior; names are resolved through Alconna and Uninfo.
                 # 门槛计算，避免已退群或被错误登记的账号抬高票数。
                 eligible = {str(user_id) for user_id in eligible_user_ids if user_id}
                 active_user_set &= eligible
@@ -2960,7 +2960,7 @@ class PigDataManager:
         message_id: str = "",
         error: str = "",
     ) -> DailyReportDeliveryTransitionResult:
-        """原子保存 Local 日报状态；sending 必须先落盘再允许调用 QQ 发送。"""
+        # Adapter-neutral behavior; names are resolved through Alconna and Uninfo.
 
         async with self._lock:
             raw = (

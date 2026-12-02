@@ -259,7 +259,7 @@ async def _prepare_outcome_with_retry(
 
 
 async def _mark_sending_with_retry(reservation: RoastReservation) -> RoastReservation | None:
-    """幂等确认 sending；只有拿到成功响应后才调用外部 QQ 发送接口。"""
+    # Adapter-neutral behavior; names are resolved through Alconna and Uninfo.
 
     for attempt, delay in enumerate((0.0, 0.25, 0.75), start=1):
         if delay:
@@ -575,7 +575,7 @@ async def _prepare_reservation_message(outcome: RoastOutcome):
             image_file,
             cache_final_card=False,
         )
-        # QQ 会自行分隔文字和图片；旧结果快照可能仍带有尾部换行。
+        # Adapter-neutral behavior; names are resolved through Alconna and Uninfo.
         return MessageSegment.text(outcome.extra_text.rstrip("\n")) + MessageSegment.image(render_result.data)
     return MessageSegment.text(outcome.plain_text)
 
@@ -727,7 +727,7 @@ async def deliver_ready_reservations(delivery_bot_id: str) -> ReservationDeliver
             )
             continue
 
-        # 从这里开始 QQ 消息已经成功发送。即使 Cloud complete 暂时失败，也不能再把
+        # Adapter-neutral behavior; names are resolved through Alconna and Uninfo.
         # sending 放回 ready，否则下一次机会式检查会把同一条结果重复发进群。
         event = _build_reservation_event(reservation, outcome)
         if not await _complete_after_send(reservation, event):

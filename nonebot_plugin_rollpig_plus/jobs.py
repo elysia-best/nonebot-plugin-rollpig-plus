@@ -224,24 +224,6 @@ async def resource_sync_job():
 # ================================ 猪圈日报任务 ================================ #
 
 
-def _group_ids_from_response(response: object) -> set[str] | None:
-    """兼容 OneBot 直接列表与包裹 data 的群列表响应；格式非法返回 None。"""
-
-    if isinstance(response, dict):
-        response = response.get("data")
-    if not isinstance(response, list):
-        return None
-    group_ids: set[str] = set()
-    for item in response:
-        if not isinstance(item, dict):
-            return None
-        group_id = item.get("group_id") or item.get("groupId")
-        if not isinstance(group_id, (int, str)) or not str(group_id).strip():
-            return None
-        group_ids.add(str(group_id))
-    return group_ids
-
-
 async def resolve_daily_report_bots(group_ids: list[str]) -> dict[str, Bot]:
     """为目标群匹配发送 Bot（多 Bot 同群取最小 self_id）。"""
 
@@ -272,16 +254,6 @@ async def resolve_daily_report_bots(group_ids: list[str]) -> dict[str, Bot]:
 
 
 # ================================ 日报群资料聚合 ================================ #
-
-
-def _group_member_rows(response: object) -> list[dict]:
-    """兼容 OneBot 直接列表与包裹 data 的群成员列表响应。"""
-
-    if isinstance(response, dict):
-        response = response.get("data")
-    if not isinstance(response, list):
-        return []
-    return [dict(item) for item in response if isinstance(item, dict)]
 
 
 async def load_daily_group_member_names(bot: Bot, group_id: str) -> dict[str, str]:
@@ -742,15 +714,6 @@ async def render_latest_daily_report_query_card(
     return result
 
 
-def _daily_report_message_id(response: object) -> str:
-    """兼容 OneBot 直接字典与包裹 data 的发送响应，只记录可确认的消息 ID。"""
-
-    if not isinstance(response, dict):
-        return ""
-    payload = response.get("data") if isinstance(response.get("data"), dict) else response
-    return str(payload.get("message_id") or payload.get("messageId") or "")
-
-
 def _normalize_daily_report_claim_result(
     result: object,
 ) -> DailyReportDeliveryClaimResult:
@@ -850,14 +813,14 @@ def _daily_report_error_summary(error: Exception) -> str:
 
 
 def _is_retryable_daily_report_send_failure(error: Exception) -> bool:
-    """只把 NapCat 明确返回的富媒体传输失败视为确认未发送。"""
+    """Retry only after a clear media-transfer rejection."""
 
-    if not error.__class__.__name__ == "ActionFailed":
-        return False
+    info = getattr(error, "info", None)
     details = " ".join(
-        str(error.info.get(key) or "")
+        str(info.get(key) or "") if isinstance(info, dict) else ""
         for key in ("message", "wording", "msg", "errMsg", "error")
-    ).casefold()
+    ) + " " + str(error)
+    details = details.casefold()
     return "rich media transfer failed" in details
 
 
@@ -995,7 +958,7 @@ async def _deliver_daily_report_claim(
             raise CloudStoreError("日报发送完成状态未获 Cloud 确认")
         return True, True, "", "sent"
     except Exception as error:
-        # sending 前可以安全释放；进入 sending 后，只有 NapCat 明确拒绝富媒体发送
+        # sending 前可以安全释放；进入 sending 后，仅在适配器明确拒绝富媒体发送时回滚
         # 才请求重领。超时、断连等结果不明的异常仍冻结为 uncertain，避免重复消息。
         transition_action = "release"
         if sending_started:

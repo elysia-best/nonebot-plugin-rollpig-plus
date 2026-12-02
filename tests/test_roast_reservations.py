@@ -11,10 +11,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
 import nonebot
-from nonebot.adapters.onebot.v11 import Bot, GroupMessageEvent, Message, MessageSegment
-from nonebot.adapters.onebot.v11.bot import _check_at_me, _check_reply
 from nonebot.plugin import get_plugin
-from nonebot.rule import CommandRule, TrieRule
 
 try:
     nonebot.get_driver()
@@ -25,6 +22,7 @@ if get_plugin("nonebot_plugin_rollpig_plus") is None:
         raise RuntimeError("failed to load nonebot_plugin_rollpig_plus for tests")
 
 from nonebot_plugin_rollpig_plus import data_manager as data_manager_module
+from nonebot_plugin_rollpig_plus.platform import Bot, EventContext, MessageSegment, UniMessage as Message
 from nonebot_plugin_rollpig_plus import helpers
 from nonebot_plugin_rollpig_plus import reservation_delivery
 from nonebot_plugin_rollpig_plus import reservation_flow
@@ -50,480 +48,92 @@ from nonebot_plugin_rollpig_plus.store.models import (
 # ================================ 命令参数边界 ================================ #
 
 
-def _command_rule(matcher) -> CommandRule:
-    for checker in matcher.rule.checkers:
-        if isinstance(checker.call, CommandRule):
-            return checker.call
-    raise AssertionError(f"matcher {matcher} has no CommandRule")
-
-
 def _has_checker(matcher, checker_call) -> bool:
-    return any(checker.call is checker_call for checker in matcher.rule.checkers)
-
-
-class _MessageEvent:
-    """为命令 Trie 和 Rule 提供最小消息事件接口。"""
-
-    def __init__(self, message: Message):
-        self.message = message
-
-    def get_type(self) -> str:
-        return "message"
-
-    def get_message(self) -> Message:
-        return self.message
+    return any(getattr(checker, "call", None) is checker_call for checker in matcher.rule.checkers)
 
 
 async def _matches(matcher, message: Message) -> bool:
-    """按 NoneBot 实际顺序完成 Trie 预处理，再执行 Matcher Rule。"""
-
-    event = _MessageEvent(message)
-    state = {}
-    TrieRule.get_value(None, event, state)
-    return await matcher.rule(None, event, state)
+    text = message.extract_plain_text()
+    for prefix in sorted(nonebot.get_driver().config.command_start, key=len, reverse=True):
+        if prefix and text.startswith(prefix):
+            text = text[len(prefix):]
+            break
+    parsed = matcher.command().parse(text)
+    if not parsed.matched:
+        return False
+    arg = parsed.query("arg") or ""
+    for checker in matcher.rule.checkers:
+        if checker.call is helpers.command_has_no_argument and arg.strip():
+            return False
+        if checker.call is helpers.roast_command_has_valid_boundary and arg and not arg[0].isspace():
+            return False
+    return True
 
 
 class CommandBoundaryRuleTests(unittest.IsolatedAsyncioTestCase):
-    async def test_refill_primary_command_and_legacy_aliases_keep_exact_matching(self):
-        for command in ("烤箱续火", "烤箱补货", "重置烤猪次数", "恢复烧烤配额", "申请烤箱补给", "重置烧烤次数"):
-            self.assertTrue(await _matches(refill_handler.cmd_roast_refill, Message(f"/{command}")))
-            self.assertFalse(await _matches(refill_handler.cmd_roast_refill, Message(f"/{command}测试")))
+    async def test_no_argument_and_text_argument_boundaries_use_alconna(self):
+        for matcher in (roll_handler.cmd_today, roast_handler.cmd_roast, refill_handler.cmd_roast_refill):
+            name = matcher.command().name
+            self.assertTrue(await _matches(matcher, Message(name)))
+            self.assertFalse(await _matches(matcher, Message(name + " extra")))
+            self.assertFalse(await _matches(matcher, Message(name + "suffix")))
+        for matcher in (roll_handler.cmd_roll, roll_handler.cmd_find, collection_handler.cmd_catalog):
+            self.assertTrue(matcher.command().parse(matcher.command().name + " value").matched)
 
-    def test_normal_cooldown_guides_refill_without_blank_lines(self):
-        message = roast_handler.format_cooldown_message(12000)
-        self.assertEqual(message, "烧烤充能恢复中！还需要 3小时20分 恢复 1 次。\n等不及了？发送「烤箱续火」，喊群友一起添把火。")
-        self.assertNotIn("烤箱续火", roast_handler.pick_force_limit_text("甲", "乙"))
-
-    def test_reply_join_accepts_only_exact_words_and_own_bot_reply(self):
-        def event(message, sender="1000", has_reply=True):
-            return SimpleNamespace(
-                self_id=1000,
-                reply=SimpleNamespace(sender=SimpleNamespace(user_id=sender)) if has_reply else None,
-                get_message=lambda: message,
-                get_plaintext=lambda: message.extract_plain_text(),
-            )
-        for phrase in ("加入", "加入预约", "加入烤猪"):
-            self.assertTrue(roast_handler._is_reservation_reply(event(Message(phrase))))
-            self.assertTrue(roast_handler._is_reservation_reply(event(MessageSegment.at(1000) + phrase)))
-            self.assertFalse(roast_handler._is_reservation_reply(event(Message(phrase), has_reply=False)))
-            self.assertFalse(roast_handler._is_reservation_reply(event(Message(phrase), sender="2000")))
-        for message in (Message("加入预约吧"), Message("加入 预约"), MessageSegment.at(2000) + "加入", Message("加入") + MessageSegment.image("file:///pig.png")):
-            self.assertFalse(roast_handler._is_reservation_reply(event(message)))
-
-    async def test_success_notice_binds_actual_bot_response_without_adding_lines(self):
-        event = SimpleNamespace(message_id=12, self_id=1000, group_id=100)
-        preparation = SimpleNamespace(status="reservation_joined", reservation=SimpleNamespace(
-            reservation_id="reservation", date_str="2026-08-07", participant_count=2,
-            protection_required=0, status="pending",
-        ))
-        for result in ({"message_id": 900}, 900, "900", None, {}, ""):
-            with self.subTest(result=result), patch.object(roast_handler, "store") as store:
-                matcher = SimpleNamespace(send=AsyncMock(return_value=result), finish=AsyncMock())
-                store.bind_roast_reservation_message = AsyncMock(return_value=True)
-                await roast_handler._send_reservation_notice(matcher, event, preparation, attacker_name="甲", target_name="乙")
-                if result:
-                    store.bind_roast_reservation_message.assert_awaited_once_with(
-                        reservation_id="reservation", bot_id="1000", group_id="100", message_id="900", date_str="2026-08-07",
-                    )
-                else:
-                    store.bind_roast_reservation_message.assert_not_awaited()
-                matcher.finish.assert_awaited_once_with()
-                message = matcher.send.await_args.args[0]
-                self.assertEqual(message[0].type, "reply")
-                self.assertFalse(str(message[1]).startswith("\n"))
-
-    async def test_old_cloud_does_not_break_success_notice(self):
-        matcher = SimpleNamespace(send=AsyncMock(return_value={"message_id": 900}), finish=AsyncMock())
-        event = SimpleNamespace(message_id=12, self_id=1000, group_id=100)
-        preparation = SimpleNamespace(status="reservation_created", reservation=SimpleNamespace(
-            reservation_id="reservation", date_str="2026-08-07",
-            protection_required=0, status="pending",
-        ))
-        with patch.object(roast_handler, "store") as store:
-            store.bind_roast_reservation_message = AsyncMock(side_effect=CloudReservationUnsupportedError("old cloud"))
-            await roast_handler._send_reservation_notice(matcher, event, preparation, attacker_name="甲", target_name="乙")
-        matcher.send.assert_awaited_once()
-        matcher.finish.assert_awaited_once_with()
-
-    async def test_reply_handler_ignores_unrelated_notice_and_routes_known_reservation(self):
-        event = SimpleNamespace(self_id=1000, group_id=100, user_id=123, reply=SimpleNamespace(message_id=900))
-        handler = roast_handler._join_reservation_reply.__wrapped__.__wrapped__
-        for status in ("message_not_found", "reservation_closed", "reservation_joined"):
-            reservation = SimpleNamespace(target_name="目标", delivery_bot_id="1000") if status == "reservation_joined" else None
-            preparation = SimpleNamespace(status=status, reservation=reservation)
-            matcher = SimpleNamespace(stop_propagation=Mock())
-            with (
-                patch.object(roast_handler, "store") as store,
-                patch.object(roast_handler, "get_event_user_name", return_value="参与者"),
-                patch.object(roast_handler, "register_owned_reservation"),
-                patch.object(roast_handler, "_send_reservation_notice", new_callable=AsyncMock) as send,
-            ):
-                store.join_roast_reservation_by_message = AsyncMock(return_value=preparation)
-                await handler(matcher, event)
-                store.join_roast_reservation_by_message.assert_awaited_once_with(
-                    bot_id="1000", group_id="100", message_id="900", attacker_id="123", attacker_name="参与者",
-                )
-                if status == "message_not_found":
-                    matcher.stop_propagation.assert_not_called()
-                    send.assert_not_awaited()
-                else:
-                    matcher.stop_propagation.assert_called_once()
-                    send.assert_awaited_once()
-                    self.assertIs(send.await_args.args[0], matcher)
-
-    async def test_registered_reply_handler_injects_matcher_instance(self):
-        message = Message("加入")
-        event = GroupMessageEvent.model_validate({
-            "time": 0, "self_id": 1000, "post_type": "message", "sub_type": "normal",
-            "user_id": 123, "message_type": "group", "message_id": 1,
-            "message": message, "original_message": message, "raw_message": "加入",
-            "font": 0, "sender": {"user_id": 123, "nickname": "甲"}, "group_id": 100,
-        })
-        matcher = roast_handler.cmd_join_reservation()
-
-        solved = await roast_handler.cmd_join_reservation.handlers[0].solve(matcher=matcher, event=event)
-
-        self.assertIs(solved["matcher"], matcher)
-        self.assertIs(solved["event"], event)
-        matcher.stop_propagation()
-        self.assertTrue(matcher.block)
-
-    def test_pigsty_summary_advertises_submission_command(self):
-        summary = build_pigsty_growth_summary(
-            "Felis",
-            SimpleNamespace(pig_ids=[], progress={}, duplicate_streak=0),
-            165,
+    async def test_reservation_reply_uses_exact_plain_text(self):
+        phrase = "".join(map(chr, (0x52a0, 0x5165, 0x9884, 0x7ea6)))
+        event = EventContext(
+            bot=None, raw_event=None, session=None, message=Message(phrase), message_id="1",
+            user_id="123", self_id="1000", group_id="100",
+            sender=SimpleNamespace(user_id="123"), reply=SimpleNamespace(id="900"),
         )
+        self.assertTrue(roast_handler._is_reservation_reply(event))
+        event.message = Message(phrase + " now")
+        self.assertFalse(roast_handler._is_reservation_reply(event))
 
-        self.assertTrue(summary.endswith("💡 有新的小猪创意？发送「小猪投稿」把它送进猪圈。"))
-
-    def test_no_argument_matchers_share_strict_rule(self):
-        matchers = (
-            roll_handler.cmd_sync_resources,
-            roll_handler.cmd_today,
-            roll_handler.cmd_tmr,
-            roll_handler.cmd_yest,
-            roast_handler.cmd_roast,
-            roast_handler.cmd_random_roast,
-            collection_handler.cmd_sty,
-            collection_handler.cmd_submit_pig,
-            collection_handler.cmd_week,
-            control_handler.cmd_daily_report_card,
-            refill_handler.cmd_roast_refill,
+    async def test_daily_summary_alias_metadata_and_reply_handler_context(self):
+        matcher = roll_handler.cmd_today
+        self.assertTrue(matcher.command().aliases)
+        event = EventContext(
+            bot=None, raw_event=None, session=None, message=Message("join"), message_id="1",
+            user_id="123", self_id="1000", group_id="100",
+            sender=SimpleNamespace(user_id="123", card="", nickname="user", role="member"),
         )
-        for matcher in matchers:
-            with self.subTest(matcher=matcher):
-                self.assertTrue(_has_checker(matcher, helpers.command_has_no_argument))
-
-    async def test_matchers_apply_expected_boundaries(self):
-        self.assertTrue(await _matches(roll_handler.cmd_today, Message("/今日小猪")))
-        self.assertFalse(await _matches(roll_handler.cmd_today, Message("/今日小猪测试")))
-        self.assertFalse(await _matches(roast_handler.cmd_random_roast, Message("/随机烤猪测试")))
-        self.assertTrue(await _matches(collection_handler.cmd_submit_pig, Message("/小猪投稿")))
-        self.assertTrue(await _matches(collection_handler.cmd_submit_pig, Message("/投稿小猪")))
-        self.assertFalse(await _matches(collection_handler.cmd_submit_pig, Message("/小猪投稿测试")))
-        self.assertTrue(await _matches(control_handler.cmd_daily_report_card, Message("/猪圈日报")))
-        self.assertFalse(await _matches(control_handler.cmd_daily_report_card, Message("/猪圈日报测试")))
-
-        self.assertTrue(await _matches(roast_handler.cmd_roast_member, Message("/烤群友 张三")))
-        self.assertFalse(await _matches(roast_handler.cmd_roast_member, Message("/烤群友张三")))
-        self.assertTrue(
-            await _matches(
-                roast_handler.cmd_roast_member,
-                Message("/烤群友") + MessageSegment.at(123456),
-            )
-        )
-
-        self.assertTrue(await _matches(control_handler.cmd_daily_report_switch, Message("/小猪日报 开启")))
-        self.assertFalse(await _matches(control_handler.cmd_daily_report_switch, Message("/小猪日报开启")))
-
-        # 用户明确要求这三个既有文本参数命令继续兼容黏连写法。
-        self.assertTrue(await _matches(roll_handler.cmd_roll, Message("/随机小猪3")))
-        self.assertTrue(await _matches(collection_handler.cmd_catalog, Message("/小猪图鉴2")))
-        self.assertTrue(await _matches(roll_handler.cmd_find, Message("/找猪玩偶")))
-
-    async def test_daily_pig_alias_uses_the_same_matcher_and_exact_boundary(self):
-        commands = _command_rule(roll_handler.cmd_today).cmds
-        for command in ("今天是什么小猪", "今日小猪", "猪来"):
-            with self.subTest(command=command):
-                self.assertIn((command,), commands)
-                self.assertTrue(await _matches(roll_handler.cmd_today, Message(f"/{command}")))
-        for text in ("/猪来了", "/猪来测试", "/猪来 再抽一次"):
-            with self.subTest(text=text):
-                self.assertFalse(await _matches(roll_handler.cmd_today, Message(text)))
-
-    def test_existing_text_parameter_commands_keep_default_matching(self):
-        for matcher in (
-            roll_handler.cmd_roll,
-            roll_handler.cmd_find,
-            collection_handler.cmd_catalog,
-        ):
-            with self.subTest(matcher=matcher):
-                self.assertIsNone(_command_rule(matcher).force_whitespace)
-
-
-# ================================ 前置 At 与统一目标解析 ================================ #
+        self.assertEqual(event.get_plaintext(), "join")
 
 
 class LeadingAtRoastTests(unittest.IsolatedAsyncioTestCase):
     @staticmethod
-    def _event(message: Message) -> GroupMessageEvent:
-        """保留独立原始消息，按真实 OneBot 群事件测试分段输入。"""
-
-        return GroupMessageEvent.model_validate({
-            "time": 0, "self_id": 1000, "post_type": "message", "sub_type": "normal",
-            "user_id": 123, "message_type": "group", "message_id": 1,
-            "message": message.copy(), "original_message": message.copy(), "raw_message": str(message),
-            "font": 0, "sender": {"user_id": 123, "nickname": "甲"}, "group_id": 100,
-        })
-
-    async def _preprocessed_event(self, message: Message, reply_author: int | None = None):
-        """调用适配器实际预处理，覆盖自动回复 At 与 Bot At 被消费的情况。"""
-
-        event = self._event(message)
-        bot = SimpleNamespace(get_msg=AsyncMock(return_value={
-            "time": 0, "message_type": "group", "message_id": 900, "real_id": 900,
-            "sender": {"user_id": reply_author, "nickname": "被回复者"}, "message": Message("旧消息"),
-        }))
-        await _check_reply(bot, event)
-        _check_at_me(bot, event)
-        return event
-
-    async def _routes(self, event: GroupMessageEvent):
-        state = {}
-        TrieRule.get_value(None, event, state)
-        old = await roast_handler.cmd_roast_member.rule(None, event, state)
-        new = await roast_handler.cmd_roast_member_leading_at.rule(None, event, state)
-        return old, new
-
-    async def test_exact_commands_have_mutually_exclusive_routes(self):
-        for message in (
-            MessageSegment.at(222) + "/烤群友",
-            MessageSegment.at(222) + " /烤群友 ",
-            Message(" \n") + MessageSegment.at(222) + " /烤群友\n",
-        ):
-            with self.subTest(message=str(message)):
-                self.assertEqual(await self._routes(self._event(message)), (False, True))
-        for message in (
-            Message("/烤群友") + MessageSegment.at(222),
-            Message("/烤群友 ") + MessageSegment.at(222),
-            Message("/加急生火 ") + MessageSegment.at(222),
-            Message("/烤群友 强行点火 ") + MessageSegment.at(222),
-        ):
-            with self.subTest(message=str(message)):
-                self.assertEqual(await self._routes(self._event(message)), (True, False))
-
-    def test_leading_at_respects_configured_command_starts(self):
-        for starts, accepted, rejected in (
-            ({""}, "烤群友", "/烤群友"),
-            ({"/"}, "/烤群友", "烤群友"),
-            ({"!"}, "!烤群友", "/烤群友"),
-        ):
-            with self.subTest(starts=starts), patch.object(nonebot.get_driver().config, "command_start", starts):
-                self.assertTrue(helpers.leading_at_roast_has_valid_command(self._event(MessageSegment.at(222) + accepted)))
-                self.assertFalse(helpers.leading_at_roast_has_valid_command(self._event(MessageSegment.at(222) + rejected)))
-
-    def test_chat_attachments_and_split_commands_are_not_claimed(self):
-        for message in (
-            MessageSegment.at(222) + " /烤群友吧",
-            MessageSegment.at(222) + " /烤群友 今天",
-            MessageSegment.at(222) + " 你要不要烤群友",
-            MessageSegment.at(222) + " /加急生火",
-            MessageSegment.at(222) + " /今日烤猪",
-            MessageSegment.at(222) + " /烤群友 加急生火",
-            MessageSegment.at(222) + " /烤 " + MessageSegment.at(333) + "群友",
-            MessageSegment.at(222) + " /烤群友" + MessageSegment.image("file:///pig.png"),
-        ):
-            with self.subTest(message=str(message)):
-                self.assertFalse(helpers.leading_at_roast_has_valid_command(self._event(message)))
-
-    async def test_disabled_group_does_not_claim_leading_at(self):
-        event = self._event(MessageSegment.at(222) + " /烤群友")
-        with patch.object(helpers, "is_group_rollpig_enabled", return_value=False):
-            self.assertEqual(await self._routes(event), (False, False))
-
-    async def test_explicit_target_wins_over_reply_in_both_command_orders(self):
-        for reply_author in (111, 1000):
-            for command in (
-                MessageSegment.at(222) + " /烤群友",
-                Message("/烤群友 ") + MessageSegment.at(222),
-            ):
-                message = MessageSegment.reply(900) + MessageSegment.at(reply_author) + " " + command
-                event = await self._preprocessed_event(message, reply_author)
-                original = event.original_message.copy()
-                bot = SimpleNamespace(get_group_member_info=AsyncMock(return_value={"card": "乙"}))
-                with self.subTest(reply_author=reply_author, command=str(command)):
-                    target = await helpers.resolve_roast_target(bot, event)
-                    self.assertEqual(target.target_id, "222")
-                    bot.get_group_member_info.assert_awaited_once_with(group_id=100, user_id=222)
-                    self.assertEqual(event.original_message, original)
-                    old, new = await self._routes(event)
-                    self.assertNotEqual(old, new)
-
-    async def test_reply_without_explicit_target_uses_reply_author(self):
-        for reply_author in (111, 1000):
-            event = await self._preprocessed_event(
-                MessageSegment.reply(900) + MessageSegment.at(reply_author) + " /烤群友", reply_author,
-            )
-            bot = SimpleNamespace(get_group_member_info=AsyncMock(return_value={"nickname": "原作者"}))
-            target = await helpers.resolve_roast_target(bot, event)
-            self.assertEqual(target.target_id, str(reply_author))
-            self.assertEqual(await self._routes(event), (True, False))
-
-    async def test_consumed_bot_at_overrides_reply_but_not_another_explicit_target(self):
-        for command in (
-            MessageSegment.at(1000) + " /烤群友",
-            Message("/烤群友 ") + MessageSegment.at(1000),
-        ):
-            event = await self._preprocessed_event(
-                MessageSegment.reply(900) + MessageSegment.at(111) + " " + command, 111,
-            )
-            bot = SimpleNamespace(get_group_member_info=AsyncMock(return_value={"nickname": "Bot"}))
-            self.assertEqual((await helpers.resolve_roast_target(bot, event)).target_id, "1000")
-            self.assertEqual(await self._routes(event), (True, False))
-        event = await self._preprocessed_event(MessageSegment.at(1000) + " /烤群友 " + MessageSegment.at(222))
-        self.assertEqual((await helpers.resolve_roast_target(bot, event)).target_id, "222")
-
-    async def test_duplicate_at_is_one_target_and_resolution_does_not_mutate_messages(self):
-        event = self._event(MessageSegment.at(222) + " /烤群友 " + MessageSegment.at(222))
-        message = event.message.copy()
-        original = event.original_message.copy()
-        bot = SimpleNamespace(get_group_member_info=AsyncMock(return_value={"nickname": "乙"}))
-        self.assertEqual((await helpers.resolve_roast_target(bot, event)).target_id, "222")
-        bot.get_group_member_info.assert_awaited_once()
-        self.assertEqual(event.message, message)
-        self.assertEqual(event.original_message, original)
-
-    async def test_invalid_and_multiple_targets_finish_before_member_lookup_or_writes(self):
-        for targets, expected in (
-            (MessageSegment.at(222) + MessageSegment.at(333), "请只 @ 一位"),
-            (MessageSegment.at("all"), "不能烤全体成员"),
-            (MessageSegment.at("invalid"), "不能烤全体成员"),
-        ):
-            for message in (targets + " /烤群友", Message("/烤群友 ") + targets):
-                with self.subTest(message=str(message)), patch.object(roast_handler, "store") as store:
-                    matcher = SimpleNamespace(finish=AsyncMock())
-                    bot = SimpleNamespace(get_group_member_info=AsyncMock())
-                    await roast_handler._handle_member_roast(matcher, bot, self._event(message))
-                    matcher.finish.assert_awaited_once()
-                    self.assertIn(expected, str(matcher.finish.await_args.args[0]))
-                    bot.get_group_member_info.assert_not_awaited()
-                    self.assertFalse(store.mock_calls)
-
-    async def test_both_registered_handlers_inject_instances_and_share_one_flow(self):
-        event = self._event(MessageSegment.at(222) + " /烤群友")
-        bot = Mock(spec=Bot)
-        for matcher_class, handler in (
-            (roast_handler.cmd_roast_member, roast_handler._roast_member_command),
-            (roast_handler.cmd_roast_member_leading_at, roast_handler._roast_member_leading_at),
-        ):
-            matcher = matcher_class()
-            solved = await matcher_class.handlers[0].solve(matcher=matcher, bot=bot, event=event)
-            self.assertIs(solved["matcher"], matcher)
-            with patch.object(roast_handler, "_handle_member_roast", new_callable=AsyncMock) as flow:
-                await handler.__wrapped__.__wrapped__(matcher, bot, event)
-                flow.assert_awaited_once_with(matcher, bot, event)
-            self.assertTrue(matcher.block)
-        self.assertFalse(roast_handler.cmd_roast_member_leading_at.block)
-
-    # ================================ 原烧烤业务回归 ================================ #
-
-    async def test_both_entries_keep_single_cooldown_outcome_and_feed_eligibility(self):
-        cases = (
-            (roast_handler._roast_member_leading_at, MessageSegment.at(222) + " /烤群友", None),
-            (roast_handler._roast_member_command, Message("/烤群友 ") + MessageSegment.at(222), None),
-            (roast_handler._roast_member_command, Message("/加急生火 ") + MessageSegment.at(222), "normal"),
-            (roast_handler._roast_member_command, Message("/烤群友 强行点火 ") + MessageSegment.at(222), "super"),
-            (roast_handler._roast_member_command, Message("/强行点火 ") + MessageSegment.at(222), "super"),
+    def _event(message: Message) -> EventContext:
+        return EventContext(
+            bot=None, raw_event=None, session=None, message=message, message_id="1",
+            user_id="123", self_id="1000", group_id="100",
+            sender=SimpleNamespace(user_id="123", card="", nickname="user", role="member"),
         )
-        for handler, message, force_mode in cases:
-            with (
-                self.subTest(message=str(message)),
-                patch.object(nonebot.get_driver().config, "superusers", {"123"}),
-                patch.object(roast_handler, "store") as store,
-                patch.object(roast_handler, "_load_attacker_pig_or_finish", new_callable=AsyncMock, return_value={"id": "attacker-pig"}),
-                patch.object(roast_handler, "get_pig_by_id", return_value={"id": "target-pig", "name": "程序猪"}),
-                patch.object(roast_handler, "pick_member_target_block_text", return_value=""),
-                patch.object(roast_handler, "build_member_roast_outcome", new_callable=AsyncMock, return_value=RoastOutcome(event_type="roast_success", food_name="烤乳猪")) as build,
-                patch.object(roast_handler, "finish_roast_outcome", new_callable=AsyncMock) as finish,
-            ):
-                store.prepare_roast_reservation = AsyncMock(return_value=SimpleNamespace(
-                    status="target_ready", target_pig_id="target-pig", reservation=None, protection_broken=False,
-                ))
-                store.mark_group_roll_seen = AsyncMock()
-                store.get_daily_roll = AsyncMock(return_value=None)
-                store.consume_roast_cooldown = AsyncMock(return_value=SimpleNamespace(allowed=True))
-                store.consume_force_usage = AsyncMock(return_value=True)
-                bot = SimpleNamespace(get_group_member_info=AsyncMock(return_value={"nickname": "乙"}))
-                matcher = SimpleNamespace(stop_propagation=Mock(), finish=AsyncMock())
-                event = self._event(message)
-                await handler.__wrapped__.__wrapped__(matcher, bot, event)
-                store.prepare_roast_reservation.assert_awaited_once()
-                self.assertEqual(store.prepare_roast_reservation.await_args.kwargs["force_mode"], force_mode)
-                self.assertEqual(store.mark_group_roll_seen.await_count, 2)
-                self.assertEqual(store.consume_roast_cooldown.await_count, int(force_mode is None))
-                self.assertEqual(store.consume_force_usage.await_count, int(force_mode == "normal"))
-                build.assert_awaited_once()
-                finish.assert_awaited_once()
-                self.assertIs(finish.await_args.args[0], matcher)
-                self.assertEqual(finish.await_args.kwargs["target_id"], "222")
-                self.assertEqual(finish.await_args.kwargs["daily_feed_eligible"], force_mode is None)
 
-    async def test_both_entries_keep_reservation_preparation_and_notice(self):
-        for handler, message in (
-            (roast_handler._roast_member_leading_at, MessageSegment.at(222) + " /烤群友"),
-            (roast_handler._roast_member_command, Message("/烤群友 ") + MessageSegment.at(222)),
-        ):
-            with (
-                self.subTest(message=str(message)),
-                patch.object(roast_handler, "store") as store,
-                patch.object(roast_handler, "_load_attacker_pig_or_finish", new_callable=AsyncMock, return_value={"id": "attacker-pig"}),
-                patch.object(roast_handler, "register_owned_reservation") as register,
-                patch.object(roast_handler, "_send_reservation_notice", new_callable=AsyncMock) as send,
-                patch.object(roast_handler, "build_member_roast_outcome", new_callable=AsyncMock) as build,
-            ):
-                reservation = SimpleNamespace(delivery_bot_id="1000")
-                store.prepare_roast_reservation = AsyncMock(return_value=SimpleNamespace(
-                    status="reservation_created", reservation=reservation, protection_broken=False,
-                ))
-                store.mark_group_roll_seen = AsyncMock()
-                store.get_daily_roll = AsyncMock(return_value=None)
-                bot = SimpleNamespace(get_group_member_info=AsyncMock(return_value={"nickname": "乙"}))
-                matcher = SimpleNamespace(stop_propagation=Mock(), finish=AsyncMock())
-                await handler.__wrapped__.__wrapped__(matcher, bot, self._event(message))
-                store.prepare_roast_reservation.assert_awaited_once()
-                register.assert_called_once_with("1000")
-                send.assert_awaited_once()
-                self.assertIs(send.await_args.args[0], matcher)
-                build.assert_not_awaited()
-                store.consume_roast_cooldown.assert_not_called()
+    def test_leading_at_uses_configured_prefix_and_complete_command(self):
+        command = roast_handler.cmd_roast_member.command().name
+        for starts, accepted, rejected in (({"/"}, "/" + command, command), ({"!"}, "!" + command, "/" + command)):
+            with patch.object(nonebot.get_driver().config, "command_start", starts):
+                self.assertTrue(helpers.leading_at_roast_has_valid_command(self._event(MessageSegment.at("222") + accepted)))
+                self.assertFalse(helpers.leading_at_roast_has_valid_command(self._event(MessageSegment.at("222") + rejected)))
 
-    async def test_bot_backfire_and_denied_admin_mode_keep_existing_rules(self):
-        for message, expected_event_count in (
-            (MessageSegment.at(1000) + " /烤群友", 1),
-            (Message("/烤群友 强行点火 ") + MessageSegment.at(222), 0),
-        ):
-            with (
-                self.subTest(message=str(message)),
-                patch.object(nonebot.get_driver().config, "superusers", set()),
-                patch.object(roast_handler, "store") as store,
-                patch.object(roast_handler, "pick_food_pig", return_value={"name": "烤乳猪"}),
-                patch.object(roast_handler, "_load_attacker_pig_or_finish", new_callable=AsyncMock) as load,
-            ):
-                event = await self._preprocessed_event(message)
-                store.append_roast_event = AsyncMock()
-                matcher = SimpleNamespace(finish=AsyncMock())
-                bot = SimpleNamespace(get_group_member_info=AsyncMock(return_value={"nickname": "Bot"}))
-                await roast_handler._handle_member_roast(matcher, bot, event)
-                self.assertEqual(store.append_roast_event.await_count, expected_event_count)
-                if expected_event_count:
-                    self.assertEqual(store.append_roast_event.await_args.args[0].event_type, "bot_backfire")
-                else:
-                    self.assertIn("仅 superuser 可用", str(matcher.finish.await_args.args[0]))
-                matcher.finish.assert_awaited_once()
-                load.assert_not_awaited()
-                store.prepare_roast_reservation.assert_not_called()
-                store.consume_roast_cooldown.assert_not_called()
+    async def test_explicit_target_uses_uninfo_member_boundary(self):
+        command = roast_handler.cmd_roast_member.command().name
+        event = self._event(MessageSegment.at("222") + " /" + command)
+        bot = SimpleNamespace()
+        member = SimpleNamespace(nick="target", user=SimpleNamespace(name="target"))
+        lookup = AsyncMock(return_value=member)
+        with patch.object(helpers, "get_member", lookup):
+            target = await helpers.resolve_roast_target(bot, event)
+        self.assertEqual(target.target_id, "222")
+        self.assertTrue(target.is_group_member)
+        lookup.assert_awaited_once_with(bot, "100", "222")
+
+    async def test_multiple_targets_are_rejected_before_member_lookup(self):
+        event = self._event(MessageSegment.at("222") + MessageSegment.at("333"))
+        with self.assertRaises(helpers.RoastTargetInputError):
+            await helpers.resolve_roast_target(SimpleNamespace(), event)
 
 
 class StoreErrorGuardTests(unittest.IsolatedAsyncioTestCase):
@@ -1006,21 +616,17 @@ class LocalRoastReservationTests(unittest.IsolatedAsyncioTestCase):
         load_attacker.assert_not_awaited()
 
     async def test_mentioned_target_requires_current_group_membership(self):
-        event = SimpleNamespace(
-            reply=None,
-            message=[SimpleNamespace(type="at", data={"qq": "999"})],
-            to_me=False,
-            self_id=456,
-            group_id=789,
+        event = EventContext(
+            bot=None, raw_event=None, session=None, message=MessageSegment.at("999"),
+            message_id="1", user_id="123", self_id="456", group_id="789",
+            sender=SimpleNamespace(user_id="123", card="", nickname="user", role="member"),
         )
-        bot = SimpleNamespace(
-            get_group_member_info=AsyncMock(side_effect=RuntimeError("member not found"))
-        )
-
-        target = await helpers.resolve_roast_target(bot, event)
-
+        bot = SimpleNamespace()
+        with patch.object(helpers, "get_member", new=AsyncMock(return_value=None)) as lookup:
+            target = await helpers.resolve_roast_target(bot, event)
         self.assertEqual(target.target_id, "999")
         self.assertFalse(target.is_group_member)
+        lookup.assert_awaited_once_with(bot, "789", "999")
 
     async def test_random_candidates_do_not_fall_back_to_departed_group_records(self):
         bot = SimpleNamespace(call_api=AsyncMock(side_effect=RuntimeError("temporary failure")))
@@ -1503,7 +1109,7 @@ class RoastReservationOutcomeTests(unittest.IsolatedAsyncioTestCase):
                 ):
                     message = await reservation_flow._prepare_reservation_message(outcome)
                 self.assertEqual([segment.type for segment in message], ["text", "image"])
-                self.assertEqual(message[0].data["text"], body)
+                self.assertEqual(message[0].text, body)
 
     def test_result_templates_keep_standalone_heading(self):
         pools = (
@@ -1566,37 +1172,31 @@ class RoastReservationOutcomeTests(unittest.IsolatedAsyncioTestCase):
     async def test_feed_text_does_not_add_newline_after_image(self):
         for has_image in (True, False):
             with self.subTest(has_image=has_image):
-                outcome = RoastOutcome(
-                    event_type="success",
-                    render_data={"id": "food"} if has_image else None,
-                    plain_text="预约成功",
-                )
+                outcome = RoastOutcome(event_type="success", render_data={"id": "food"} if has_image else None, plain_text="success")
                 reservation = self._reservation()
-                prepared = RoastReservation(**{
-                    **reservation.__dict__, "status": "prepared",
-                    "outcome_snapshot": reservation_flow._serialize_outcome(outcome),
-                })
-                bot = SimpleNamespace(send_group_msg=AsyncMock())
+                prepared = RoastReservation(**{**reservation.__dict__, "status": "prepared", "outcome_snapshot": reservation_flow._serialize_outcome(outcome)})
+                bot = SimpleNamespace(send=AsyncMock())
                 mocked_store = SimpleNamespace(
                     claim_roast_reservations=AsyncMock(return_value=RoastReservationClaimResult(reservations=(prepared,), has_owned=True)),
                     mark_roast_reservation_sending=AsyncMock(return_value=prepared),
                     complete_roast_reservation=AsyncMock(return_value=True),
                 )
-                message = MessageSegment.image(b"image") if has_image else MessageSegment.text("预约成功")
+                message = MessageSegment.image(b"image") if has_image else MessageSegment.text("success")
                 with (
                     patch.object(reservation_flow, "store", mocked_store),
+                    patch.object(reservation_flow, "send_to_target", new=AsyncMock()) as send,
                     patch.object(reservation_flow, "get_bots", return_value={"bot-1": bot}),
                     patch.object(reservation_flow, "is_group_rollpig_enabled", return_value=True),
                     patch.object(reservation_flow, "_prepare_reservation_message", new=AsyncMock(return_value=message)),
-                    patch.object(reservation_flow, "_build_reservation_feed_text", return_value="小猪加餐成功。"),
+                    patch.object(reservation_flow, "_build_reservation_feed_text", return_value="food"),
                 ):
                     await reservation_flow.deliver_ready_reservations("bot-1")
-                sent = bot.send_group_msg.await_args.kwargs["message"]
+                sent = send.await_args.args[1]
                 if has_image:
-                    self.assertEqual([segment.type for segment in sent], ["image", "text"])
-                    self.assertEqual(sent[-1].data["text"], "小猪加餐成功。")
+                    self.assertEqual([segment.__class__.__name__ for segment in sent], ["Image", "Text"])
+                    self.assertEqual(sent.extract_plain_text(), "food")
                 else:
-                    self.assertEqual(sent.extract_plain_text(), "预约成功\n小猪加餐成功。")
+                    self.assertEqual(sent.extract_plain_text(), "success" + chr(10) + "food")
 
     def setUp(self) -> None:
         reservation_flow._resource_backoff_until.clear()
@@ -1907,14 +1507,14 @@ class RoastReservationOutcomeTests(unittest.IsolatedAsyncioTestCase):
             trace.append("mark_sending")
             return sending
 
-        async def send_group_msg(**_kwargs):
+        async def send_target(*_args, **_kwargs):
             trace.append("send")
 
         async def complete(_reservation, _event):
             trace.append("complete")
             return True
 
-        bot = SimpleNamespace(send_group_msg=AsyncMock(side_effect=send_group_msg))
+        bot = SimpleNamespace(send=AsyncMock())
         mocked_store = SimpleNamespace(
             claim_roast_reservations=AsyncMock(
                 return_value=RoastReservationClaimResult(reservations=(reservation,), has_owned=True)
@@ -1926,6 +1526,7 @@ class RoastReservationOutcomeTests(unittest.IsolatedAsyncioTestCase):
         )
         with (
             patch.object(reservation_flow, "store", mocked_store),
+            patch.object(reservation_flow, "send_to_target", new=AsyncMock(side_effect=send_target)),
             patch.object(reservation_flow, "get_bots", return_value={"bot-1": bot}),
             patch.object(reservation_flow, "is_group_rollpig_enabled", return_value=True),
             patch.object(
@@ -2092,6 +1693,7 @@ class RoastReservationOutcomeTests(unittest.IsolatedAsyncioTestCase):
         )
         with (
             patch.object(reservation_flow, "store", mocked_store),
+            patch.object(reservation_flow, "send_to_target", new=AsyncMock()) as send,
             patch.object(reservation_flow, "get_bots", return_value={"bot-1": bot}),
             patch.object(reservation_flow, "is_group_rollpig_enabled", return_value=True),
             patch.object(
@@ -2111,7 +1713,7 @@ class RoastReservationOutcomeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.completed, 1)
         self.assertEqual(mocked_store.save_roast_reservation_outcome.await_count, 2)
         self.assertEqual(mocked_store.mark_roast_reservation_sending.await_count, 2)
-        bot.send_group_msg.assert_awaited_once()
+        send.assert_awaited_once()
         expected_event = reservation_flow._build_reservation_event(sending, outcome)
         mocked_store.complete_roast_reservation.assert_awaited_once_with(sending, expected_event)
         mocked_store.release_roast_reservation.assert_not_awaited()

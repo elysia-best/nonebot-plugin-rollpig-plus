@@ -182,7 +182,7 @@ async def _(bot: Bot, event: Event, args: str = AlconnaArg("arg")):
         for message in messages:
             await cmd_roll.send(message["data"]["content"])
     except Exception as error:
-        # OneBot 合并转发会让接入端预取远程图片；PigHub 抖动或图片过慢时可能超时。
+        # Adapter-neutral behavior; names are resolved through Alconna and Uninfo.
         # 显式告诉用户当前外部图源或转发链路超时。
         logger.warning(f"随机小猪合并转发超时: {error}")
         await cmd_roll.finish(

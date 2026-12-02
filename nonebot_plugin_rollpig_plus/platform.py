@@ -2,14 +2,18 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from types import SimpleNamespace
+from collections.abc import Awaitable, Callable, Iterable
 from typing import Annotated, Any
 
 from nonebot.adapters import Bot, Event as RawEvent, Message
 from nonebot.params import Depends
 from arclet.alconna import Alconna, Args
+from nonebot.rule import Rule
 from nonebot_plugin_alconna import Reply, UniMessage, on_alconna
 from nonebot_plugin_alconna.params import AlconnaArg
-from nonebot_plugin_alconna.uniseg import Target, get_message_id, get_target
+from nonebot_plugin_alconna.uniseg import (
+    Emoji, Receipt, Target, get_message_id, get_target, message_reaction,
+)
 from nonebot_plugin_uninfo import SceneType, Session, UniSession, get_interface
 
 
@@ -35,6 +39,43 @@ class MessageSegment:
         return UniMessage.at(str(user_id))
 
 
+ReactionReader = Callable[[Bot, str, str], Awaitable[Iterable[str]]]
+_reaction_readers: dict[str, ReactionReader] = {}
+
+
+def register_reaction_reader(adapter_name: str, reader: ReactionReader) -> None:
+    """Register adapter-specific reaction-user lookup behind a generic boundary."""
+
+    _reaction_readers[str(adapter_name).casefold()] = reader
+
+
+async def get_reaction_users(bot: Bot, message_id: str, emoji: str) -> set[str]:
+    adapter = getattr(bot, "adapter", None)
+    adapter_name = adapter.get_name().casefold() if adapter else ""
+    reader = _reaction_readers.get(adapter_name)
+    if reader is None:
+        # Adapters may expose this optional capability directly without a plugin bridge.
+        reader = getattr(bot, "get_message_reaction_users", None)
+    if reader is None:
+        raise NotImplementedError(
+            f"adapter {adapter_name!r} does not expose reaction-user lookup"
+        )
+    users = await reader(bot, str(message_id), str(emoji))
+    return {str(user_id) for user_id in users if user_id is not None and str(user_id)}
+
+
+async def add_reaction(receipt: Receipt, emoji: str) -> bool:
+    if not receipt.reactionable:
+        return False
+    await receipt.reaction(Emoji(str(emoji)))
+    return True
+
+
+async def add_reaction_to_event(bot: Bot, event: RawEvent, message_id: str, emoji: str) -> bool:
+    await message_reaction(Emoji(str(emoji)), message_id=str(message_id), event=event, bot=bot)
+    return True
+
+
 @dataclass
 class EventContext:
     bot: Bot
@@ -55,14 +96,19 @@ class EventContext:
         user = session.user if session else None
         member = session.member if session else None
         scene = session.scene if session else None
+        raw_sender = getattr(event, "sender", None)
+        raw_user_id = user.id if user else getattr(raw_sender, "user_id", None) or event.get_user_id()
         sender = SimpleNamespace(
-            user_id=str(user.id) if user else str(event.get_user_id()),
-            card=(member.nick if member else None) or (user.nick if user else None) or "",
-            nickname=(user.name if user else None) or str(event.get_user_id()),
-            role=(member.role.name if member and member.role else ""),
+            user_id=str(raw_user_id),
+            card=(member.nick if member else None) or getattr(raw_sender, "card", "") or (user.nick if user else None) or "",
+            nickname=(user.name if user else None) or getattr(raw_sender, "nickname", None) or str(raw_user_id),
+            role=(member.role.name if member and member.role else getattr(raw_sender, "role", "")),
         )
         reply = next(iter(message.get(Reply)), None)
-        self_id = str(session.self_id) if session else str(bot.self_id)
+        if reply is None:
+            reply = getattr(event, "reply", None)
+        self_id = str(session.self_id) if session else str(getattr(bot, "self_id", ""))
+        group_id = scene.id if scene and scene.type == SceneType.GROUP else str(getattr(event, "group_id", "") or "")
         return cls(
             bot=bot,
             raw_event=event,
@@ -71,7 +117,7 @@ class EventContext:
             message_id=_message_id(event, bot),
             user_id=sender.user_id,
             self_id=self_id,
-            group_id=scene.id if scene and scene.type == SceneType.GROUP else "",
+            group_id=group_id,
             sender=sender,
             reply=reply,
             to_me=any(getattr(segment, "target", None) == self_id for segment in message),
@@ -141,7 +187,7 @@ async def send_to_target(target: Target, message: str | UniMessage, bot: Bot | N
 def group_target(group_id: str, bot: Bot | None = None) -> Target:
     return Target(
         str(group_id),
-        self_id=str(bot.self_id) if bot is not None else None,
+        self_id=str(getattr(bot, "self_id", "")) if bot is not None else None,
     )
 
 
@@ -151,21 +197,30 @@ async def send_to_event(bot: Bot, event: EventContext, message: str | UniMessage
 
 
 async def get_member(bot: Bot, group_id: str, user_id: str):
-    interface = get_interface(bot)
+    try:
+        interface = get_interface(bot)
+    except (AttributeError, LookupError):
+        return None
     if interface is None:
         return None
     return await interface.get_member(SceneType.GROUP, str(group_id), str(user_id))
 
 
 async def get_members(bot: Bot, group_id: str):
-    interface = get_interface(bot)
+    try:
+        interface = get_interface(bot)
+    except (AttributeError, LookupError):
+        return []
     if interface is None:
         return []
     return await interface.get_members(SceneType.GROUP, str(group_id))
 
 
 async def get_group_scenes(bot: Bot):
-    interface = get_interface(bot)
+    try:
+        interface = get_interface(bot)
+    except (AttributeError, LookupError):
+        return []
     if interface is None:
         return []
     return await interface.get_scenes(SceneType.GROUP)
@@ -174,12 +229,19 @@ async def get_group_scenes(bot: Bot):
 def on_command(command: str, *, aliases: set[str] | tuple[str, ...] | None = None, **kwargs):
     """Register a cross-adapter command with an optional plain-text argument."""
     alconna = Alconna(command, Args["arg", str, ""])
-    return on_alconna(alconna, aliases=aliases, **kwargs)
+    extra_rule = kwargs.pop("rule", None)
+    matcher = on_alconna(alconna, aliases=aliases, **kwargs)
+    if extra_rule is not None:
+        parsed_rule = extra_rule if isinstance(extra_rule, Rule) else Rule(extra_rule)
+        matcher.rule = matcher.rule & parsed_rule
+    return matcher
 
 
 __all__ = [
     "Bot", "Event", "Message", "MessageSegment", "RollpigEvent", "EventContext",
     "is_group_event", "event_target", "send_to_target", "send_to_event", "get_member", "get_members",
     "UniMessage", "Target", "Reply",
-    "on_command", "AlconnaArg",
+    "on_command", "AlconnaArg", "message_reaction",
+    "register_reaction_reader", "get_reaction_users", "add_reaction", "ReactionReader",
+    "add_reaction_to_event",
 ]
