@@ -1,6 +1,6 @@
 import random
 
-from ..platform import Bot, Event, EventContext, MessageSegment, RollpigEvent, on_command
+from ..platform import Bot, Event, EventContext, MessageSegment, RollpigEvent, RuleEventContext, on_command
 from nonebot.log import logger
 from nonebot.matcher import Matcher
 from nonebot import on_message
@@ -285,7 +285,7 @@ cmd_roast_member = on_command(
     block=True,
 )
 
-async def _leading_at_event_rule(event: RollpigEvent) -> bool:
+async def _leading_at_event_rule(event: RuleEventContext) -> bool:
     return leading_at_roast_has_valid_command(event)
 
 
