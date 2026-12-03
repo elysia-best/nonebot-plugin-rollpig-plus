@@ -78,6 +78,11 @@ async def _matches(matcher, message: Message) -> bool:
 
 
 class CommandBoundaryRuleTests(unittest.IsolatedAsyncioTestCase):
+    async def test_alconna_commands_accept_optional_leading_bot_mention(self):
+        command = roll_handler.cmd_today.command()
+        self.assertTrue(command.parse(Message("今天是什么小猪")).matched)
+        self.assertTrue(command.parse(Message([MessageSegment.at("bot"), " 今天是什么小猪"])).matched)
+
     async def test_event_context_can_be_injected_without_bot_schema_errors(self):
         TypeAdapter(EventContext)
 
@@ -123,7 +128,8 @@ class LeadingAtRoastTests(unittest.IsolatedAsyncioTestCase):
 
     def test_leading_at_uses_configured_prefix_and_complete_command(self):
         command = roast_handler.cmd_roast_member.command().name
-        for starts, accepted, rejected in (({"/"}, "/" + command, command), ({"!"}, "!" + command, "/" + command)):
+        self.assertTrue(helpers.leading_at_roast_has_valid_command(self._event(MessageSegment.at("222") + command)))
+        for starts, accepted, rejected in (({"/"}, "/" + command, "!" + command), ({"!"}, "!" + command, "/" + command)):
             with patch.object(nonebot.get_driver().config, "command_start", starts):
                 self.assertTrue(helpers.leading_at_roast_has_valid_command(self._event(MessageSegment.at("222") + accepted)))
                 self.assertFalse(helpers.leading_at_roast_has_valid_command(self._event(MessageSegment.at("222") + rejected)))

@@ -92,7 +92,9 @@ def leading_at_roast_has_valid_command(event: EventContext) -> bool:
     if len(text_chunks) != 1:
         return False
     command_starts = get_driver().config.command_start
-    return text_chunks[0] in {f"{prefix}烤群友" for prefix in command_starts}
+    return text_chunks[0] == "烤群友" or text_chunks[0] in {
+        f"{prefix}烤群友" for prefix in command_starts
+    }
 
 
 # ================================ 事件身份与群成员工具 ================================ #

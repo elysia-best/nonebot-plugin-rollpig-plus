@@ -13,7 +13,7 @@ from nonebot.rule import Rule
 from nonebot_plugin_alconna import Reply, UniMessage, on_alconna
 from nonebot_plugin_alconna.params import AlconnaArg
 from nonebot_plugin_alconna.uniseg import (
-    Emoji, Receipt, Target, get_message_id, get_target, message_reaction,
+    At, Emoji, Receipt, Target, get_message_id, get_target, message_reaction,
 )
 from nonebot_plugin_uninfo import SceneType, Session, UniSession, get_interface
 
@@ -229,9 +229,16 @@ async def get_group_scenes(bot: Bot):
     return await interface.get_scenes(SceneType.GROUP)
 
 
+async def _optional_bot_mention(bot: Bot, event: RawEvent) -> bool:
+    message = UniMessage.of(event.get_message(), bot=bot)
+    if not message or not isinstance(message[0], At):
+        return True
+    return message[0].flag == "user" and message[0].target == str(bot.self_id)
+
+
 def on_command(command: str, *, aliases: set[str] | tuple[str, ...] | None = None, **kwargs):
     """Register a cross-adapter command with an optional plain-text argument."""
-    alconna = Alconna(command, Args["arg", str, ""])
+    alconna = Alconna(["", At], command, Args["arg", str, ""])
     extra_rule = kwargs.pop("rule", None)
     # AlconnaArg dependencies are populated by AlconnaRule only after parsing.
     # Put caller rules in ``after_rule`` so checks such as command_has_no_argument
@@ -240,6 +247,7 @@ def on_command(command: str, *, aliases: set[str] | tuple[str, ...] | None = Non
         kwargs["after_rule"] = (
             extra_rule if isinstance(extra_rule, Rule) else Rule(extra_rule)
         )
+    kwargs["rule"] = Rule(_optional_bot_mention)
     return on_alconna(alconna, aliases=aliases, **kwargs)
 
 
