@@ -7,6 +7,7 @@ from typing import Annotated, Any
 
 from nonebot.adapters import Bot, Event as RawEvent, Message
 from nonebot.params import Depends
+from pydantic import ConfigDict
 from arclet.alconna import Alconna, Args
 from nonebot.rule import Rule
 from nonebot_plugin_alconna import Reply, UniMessage, on_alconna
@@ -89,6 +90,8 @@ class EventContext:
     sender: Any
     reply: Any = None
     to_me: bool = False
+
+    __pydantic_config__ = ConfigDict(arbitrary_types_allowed=True)
 
     @classmethod
     def from_event(cls, bot: Bot, event: RawEvent, session: Session | None) -> EventContext:

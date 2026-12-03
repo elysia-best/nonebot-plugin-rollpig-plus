@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
 import nonebot
+from pydantic import TypeAdapter
 from nonebot.plugin import get_plugin
 
 try:
@@ -77,6 +78,9 @@ async def _matches(matcher, message: Message) -> bool:
 
 
 class CommandBoundaryRuleTests(unittest.IsolatedAsyncioTestCase):
+    async def test_event_context_can_be_injected_without_bot_schema_errors(self):
+        TypeAdapter(EventContext)
+
     async def test_no_argument_and_text_argument_boundaries_use_alconna(self):
         for matcher in (roll_handler.cmd_today, roast_handler.cmd_roast, refill_handler.cmd_roast_refill):
             name = matcher.command().name
