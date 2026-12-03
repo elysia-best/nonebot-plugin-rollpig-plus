@@ -49,7 +49,10 @@ from nonebot_plugin_rollpig_plus.store.models import (
 
 
 def _has_checker(matcher, checker_call) -> bool:
-    return any(getattr(checker, "call", None) is checker_call for checker in matcher.rule.checkers)
+    return any(
+        getattr(checker, "call", None) is checker_call
+        for checker in matcher._rule.after_rules.checkers
+    )
 
 
 async def _matches(matcher, message: Message) -> bool:
@@ -62,7 +65,7 @@ async def _matches(matcher, message: Message) -> bool:
     if not parsed.matched:
         return False
     arg = parsed.query("arg") or ""
-    for checker in matcher.rule.checkers:
+    for checker in matcher._rule.after_rules.checkers:
         if checker.call is helpers.command_has_no_argument and arg.strip():
             return False
         if checker.call is helpers.roast_command_has_valid_boundary and arg and not arg[0].isspace():

@@ -230,11 +230,14 @@ def on_command(command: str, *, aliases: set[str] | tuple[str, ...] | None = Non
     """Register a cross-adapter command with an optional plain-text argument."""
     alconna = Alconna(command, Args["arg", str, ""])
     extra_rule = kwargs.pop("rule", None)
-    matcher = on_alconna(alconna, aliases=aliases, **kwargs)
+    # AlconnaArg dependencies are populated by AlconnaRule only after parsing.
+    # Put caller rules in ``after_rule`` so checks such as command_has_no_argument
+    # do not run during the initial matcher rule phase with an empty state.
     if extra_rule is not None:
-        parsed_rule = extra_rule if isinstance(extra_rule, Rule) else Rule(extra_rule)
-        matcher.rule = matcher.rule & parsed_rule
-    return matcher
+        kwargs["after_rule"] = (
+            extra_rule if isinstance(extra_rule, Rule) else Rule(extra_rule)
+        )
+    return on_alconna(alconna, aliases=aliases, **kwargs)
 
 
 __all__ = [
