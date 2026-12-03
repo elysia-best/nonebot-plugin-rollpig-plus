@@ -149,12 +149,8 @@ async def _event_context(bot: Bot, event: RawEvent, session: Session | None = Un
     return EventContext.from_event(bot, event, session)
 
 
-RollpigEvent = Annotated[EventContext, Depends(_event_context)]
-Event = Annotated[EventContext, Depends(_event_context)]
-# Rule checkers on ordinary NoneBot matchers validate annotated values with
-# Pydantic. Keep the wrapped event context opaque there because it contains
-# adapter-specific Bot/Event objects that do not expose Pydantic schemas.
-RuleEventContext = Annotated[Any, Depends(_event_context)]
+Event = Annotated[Any, Depends(_event_context)]
+RollpigEvent = Event
 
 
 def is_group_event(event: EventContext | None) -> bool:
@@ -245,7 +241,7 @@ def on_command(command: str, *, aliases: set[str] | tuple[str, ...] | None = Non
 
 
 __all__ = [
-    "Bot", "Event", "Message", "MessageSegment", "RollpigEvent", "RuleEventContext", "EventContext",
+    "Bot", "Event", "Message", "MessageSegment", "RollpigEvent", "EventContext",
     "is_group_event", "event_target", "send_to_target", "send_to_event", "get_member", "get_members",
     "UniMessage", "Target", "Reply",
     "on_command", "AlconnaArg", "message_reaction",
