@@ -8,10 +8,12 @@ from functools import wraps
 from typing import Any, Awaitable, Callable
 
 from nonebot import get_driver
+from nonebot.typing import T_State
+from nonebot_plugin_alconna import CommandResult
+from nonebot_plugin_alconna.rule import ALCONNA_RESULT
 from .platform import Bot, Event, EventContext, Message, MessageSegment, get_member, get_members
 from nonebot.log import logger
 from nonebot.log import logger as nonebot_logger
-from .platform import AlconnaArg
 
 from .card_renderer import render_pig_card_image
 from .data_manager import LocalStoreUnavailableError
@@ -28,10 +30,17 @@ from .texts import DAILY_FEED_ROAST_TEXTS
 # NoneBot 的 on_command 默认按前缀命中；这些规则只收紧参数边界，不改变命令前缀与别名。
 
 
-def command_has_no_argument(command_arg: str = AlconnaArg("arg")) -> bool:
+def _parsed_command_argument(state: T_State) -> str:
+    result: CommandResult | None = state.get(ALCONNA_RESULT)
+    if result is None:
+        return ""
+    return str(result.result.query("arg", default="") or "")
+
+
+def command_has_no_argument(state: T_State) -> bool:
     """仅允许完整的无参数命令；纯尾随空白由 NoneBot 归一化为空参数。"""
 
-    return not command_arg.strip()
+    return not _parsed_command_argument(state).strip()
 
 
 def _segment_type(segment: Any) -> str:
@@ -42,11 +51,10 @@ def _segment_value(segment: Any, key: str, default: Any = None) -> Any:
     return getattr(segment, key, default)
 
 
-def roast_command_has_valid_boundary(
-    command_arg: str = AlconnaArg("arg"),
-) -> bool:
+def roast_command_has_valid_boundary(state: T_State) -> bool:
     """允许完整命令、空白参数或直接 At，拒绝与命令黏连的文本。"""
 
+    command_arg = _parsed_command_argument(state)
     return not command_arg or command_arg[0].isspace()
 
 

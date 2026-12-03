@@ -21,6 +21,8 @@ if get_plugin("nonebot_plugin_rollpig_plus") is None:
     if nonebot.load_plugin("nonebot_plugin_rollpig_plus") is None:
         raise RuntimeError("failed to load nonebot_plugin_rollpig_plus for tests")
 
+from nonebot_plugin_alconna import CommandResult
+from nonebot_plugin_alconna.rule import ALCONNA_RESULT
 from nonebot_plugin_rollpig_plus import data_manager as data_manager_module
 from nonebot_plugin_rollpig_plus.platform import Bot, EventContext, MessageSegment, UniMessage as Message
 from nonebot_plugin_rollpig_plus import helpers
@@ -64,11 +66,12 @@ async def _matches(matcher, message: Message) -> bool:
     parsed = matcher.command().parse(text)
     if not parsed.matched:
         return False
-    arg = parsed.query("arg") or ""
+    state = {ALCONNA_RESULT: CommandResult(result=parsed)}
     for checker in matcher._rule.after_rules.checkers:
-        if checker.call is helpers.command_has_no_argument and arg.strip():
-            return False
-        if checker.call is helpers.roast_command_has_valid_boundary and arg and not arg[0].isspace():
+        if checker.call in (
+            helpers.command_has_no_argument,
+            helpers.roast_command_has_valid_boundary,
+        ) and not checker.call(state):
             return False
     return True
 
